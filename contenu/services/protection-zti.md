@@ -1,13 +1,13 @@
 ---
 titre: Protection ZTi
 accroche: "Restauration automatique de l'environnement informatique : à chaque redémarrage, vos ordinateurs retrouvent leur état de référence."
-resume: "Virus des clés USB, logiciels installés sans autorisation, réglages modifiés : tout disparaît au redémarrage."
+resume: "Virus des clés USB, logiciels installés sans autorisation, réglages modifiés : tout disparaît du système au redémarrage."
 image: /images/protection-zti-redemarrage.webp
 image_partage: /images/partage-protection-zti-v6.jpg
 publics: [ecoles, entreprises, institutions, particuliers]
 points:
   - "À chaque redémarrage, le poste retrouve l'état de référence préparé par ZTi"
-  - "Logiciels installés sans autorisation, réglages modifiés, virus introduits par clé USB : rien n'est conservé"
+  - "Logiciels installés sans autorisation, réglages modifiés, virus introduits par clé USB : ces changements ne sont pas conservés sur le système protégé"
   - "Les dossiers à garder restent sur une partition dédiée, jamais effacée"
   - "Incluse dans le Pack 3 pour 24 mois, ou installée seule, sur devis"
 campagne: diagnostic-ecoles
@@ -48,7 +48,7 @@ sections:
         texte: "Le poste s'utilise comme d'habitude. Pendant la session, des modifications peuvent intervenir."
       - titre: Vous redémarrez
         texte: "Au redémarrage, la Protection ZTi remet le système dans son état de référence."
-      - titre: Le poste est comme neuf
+      - titre: Le poste redevient propre
         texte: "Les modifications de la session ne sont pas conservées. Le poste suivant démarre propre."
   - type: texte_image
     fond: blanc
@@ -57,7 +57,7 @@ sections:
     points:
       - Les logiciels installés sans autorisation
       - Les réglages modifiés, volontairement ou non
-      - Les virus introduits par clé USB
+      - "Les virus introduits par clé USB dans le système (la clé elle-même n'est pas nettoyée)"
       - Les configurations qui divergent d'un poste à l'autre
     mention: "La Protection ZTi ne remplace ni l'antivirus ni la sauvegarde de vos dossiers : elle les complète."
     image: /images/redemarrage-salle-tic.webp
@@ -80,7 +80,7 @@ sections:
   - type: texte_image
     fond: blanc
     etiquette: Vos données
-    titre: "Le système revient en arrière, vos dossiers restent."
+    titre: "Le système revient en arrière, vos dossiers rangés au bon endroit restent."
     texte: "La protection s'organise selon l'usage de chaque ordinateur. ZTi prépare cette organisation avant la mise en place, et vous explique où enregistrer ce qui doit être gardé."
     points:
       - "Salle informatique : les fichiers laissés sur le poste sont aussi effacés au redémarrage. C'est voulu : un travail d'élève se garde sur sa clé."
@@ -109,10 +109,10 @@ sections:
     fond: nuit
     etiquette: Questions fréquentes
     titre: "Protection ZTi et antivirus : les deux se complètent."
-    texte: "L'antivirus empêche les menaces d'entrer. La Protection ZTi remet le système à neuf à chaque redémarrage. Aucun ne remplace l'autre."
+    texte: "L'antivirus empêche les menaces d'entrer. La Protection ZTi remet le système dans son état de référence à chaque redémarrage. Aucun ne remplace l'autre."
     questions:
       - question: La Protection ZTi est-elle un antivirus ?
-        reponse: "Non. Elle remet le poste dans son état de référence à chaque redémarrage, ce qui fait disparaître notamment les virus introduits par clé USB. Pendant la journée, l'antivirus reste nécessaire pour surveiller les clés, les téléchargements et les pièces jointes."
+        reponse: "Non. Elle remet le poste dans son état de référence à chaque redémarrage, ce qui fait disparaître notamment les virus introduits par clé USB dans le système. La clé elle-même n'est pas nettoyée : pendant la journée, l'antivirus reste nécessaire pour surveiller les clés, les téléchargements et les pièces jointes."
       - question: Les fichiers sont-ils effacés au redémarrage ?
         reponse: "En salle informatique, oui : les fichiers laissés sur le poste sont effacés. Sur un poste d'administration ou professionnel, les dossiers enregistrés sur la partition dédiée ne sont jamais effacés. ZTi vous indique où enregistrer ce qui doit être gardé."
       - question: Comment ajouter un nouveau logiciel ?
