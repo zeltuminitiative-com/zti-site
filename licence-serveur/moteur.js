@@ -93,7 +93,8 @@ export async function traiterAdmin(requete, env, options = {}) {
     let curseur;
     do {
       const page = await env.LICENCES.list({ prefix: 'licence:', cursor: curseur });
-      for (const k of page.keys) fiches.push({ numero: k.name.slice(8), ...((await env.LICENCES.get(k.name, 'json')) || {}) });
+      // La liste de Cloudflare suit les effacements avec environ une minute de retard : une fiche vide est ignorée.
+      for (const k of page.keys) { const f = await env.LICENCES.get(k.name, 'json'); if (f) fiches.push({ numero: k.name.slice(8), ...f }); }
       curseur = page.list_complete ? null : page.cursor;
     } while (curseur);
     let revoquees = [];
