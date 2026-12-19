@@ -63,11 +63,78 @@ export function decider({ action, licence, appareil, fiche, revoquees, maintenan
   };
 }
 
+// ---------------------------------------------------------------- administration (19/12/2026)
+// POST /licence/admin, corps { jeton: "ZTIA1.<{ t:'admin', op, le, numero?, jusqua?, message?, revoquee? }>.<signature> }".
+// Seul le détenteur de la clé privée (le générateur de licences de ZTi) peut signer : pas de mot de passe.
+// Jeton valable 2 minutes (une demande captée ne peut pas être rejouée plus tard).
+// op : liste | prolonger | message | revoquer | delier.
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '86400' };
+const jsonCors = (corps, statut = 200) => new Response(JSON.stringify(corps), {
+  status: statut, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS }
+});
+const FRAICHEUR_ADMIN = 2 * 60e3;
+const FORMAT_NUMERO = /^[A-Z0-9][A-Z0-9-]{2,59}$/;
+
+export async function traiterAdmin(requete, env, options = {}) {
+  const clePublique = options.clePublique || CLE_PUBLIQUE;
+  const maintenant = options.maintenant ?? Date.now();
+  if (requete.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+  if (requete.method !== 'POST') return jsonCors({ erreur: 'méthode non permise' }, 405);
+  if (!env.LICENCES) return jsonCors({ erreur: 'service pas encore configuré' }, 503);
+  let corps;
+  try { corps = await requete.json(); } catch (_) { return jsonCors({ erreur: 'demande illisible' }, 400); }
+  const j = lireJeton(corps?.jeton, 'ZTIA1');
+  if (!j || !(await verifier(clePublique, j.donnees, j.signature)) || j.contenu?.t !== 'admin') return jsonCors({ erreur: 'demande non signée par ZTi' }, 403);
+  const c = j.contenu;
+  if (!(Math.abs(maintenant - Number(c.le)) <= FRAICHEUR_ADMIN)) return jsonCors({ erreur: 'demande périmée (vérifiez l\'heure du PC)' }, 403);
+
+  if (c.op === 'liste') {
+    const fiches = [];
+    let curseur;
+    do {
+      const page = await env.LICENCES.list({ prefix: 'licence:', cursor: curseur });
+      for (const k of page.keys) fiches.push({ numero: k.name.slice(8), ...((await env.LICENCES.get(k.name, 'json')) || {}) });
+      curseur = page.list_complete ? null : page.cursor;
+    } while (curseur);
+    let revoquees = [];
+    try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
+    return jsonCors({ fiches, revoqueesFichier: revoquees, le: maintenant });
+  }
+
+  const numero = String(c.numero || '').trim().toUpperCase();
+  if (!FORMAT_NUMERO.test(numero)) return jsonCors({ erreur: 'numéro de licence invalide' }, 400);
+  const cle = 'licence:' + numero;
+  const fiche = (await env.LICENCES.get(cle, 'json')) || {};
+  const garder = async f => { await env.LICENCES.put(cle, JSON.stringify(f)); return jsonCors({ ok: true, fiche: { numero, ...f } }); };
+  switch (c.op) {
+    case 'prolonger': {
+      if (c.jusqua === null || c.jusqua === '') { const f = { ...fiche }; delete f.jusqua; return garder(f); }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(c.jusqua))) return jsonCors({ erreur: 'date invalide (AAAA-MM-JJ)' }, 400);
+      return garder({ ...fiche, jusqua: c.jusqua });
+    }
+    case 'message': {
+      const m = String(c.message || '').slice(0, 200);
+      const f = { ...fiche, message: m }; if (!m) delete f.message;
+      return garder(f);
+    }
+    case 'revoquer': {
+      const f = { ...fiche, revoquee: !!c.revoquee }; if (!c.revoquee) delete f.revoquee;
+      return garder(f);
+    }
+    case 'delier': // efface la fiche : la licence peut être réactivée (libération annulée, poste oublié)
+      await env.LICENCES.delete(cle);
+      return jsonCors({ ok: true, efface: numero });
+    default:
+      return jsonCors({ erreur: 'opération inconnue' }, 400);
+  }
+}
+
 // Traitement complet d'une demande. env : { CLE_PRIVEE_LICENCE (secret), LICENCES (KV) } ;
 // options : { clePublique, lireEtat: () => texte du fichier d'état, maintenant }.
 export async function traiter(requete, env, action, options = {}) {
   const clePublique = options.clePublique || CLE_PUBLIQUE;
   const maintenant = options.maintenant ?? Date.now();
+  if (action === 'admin') return traiterAdmin(requete, env, options);
   if (requete.method === 'GET' && action === 'sante') {
     // État du service, sans rien révéler : le secret et la mémoire sont-ils branchés ?
     return json({ service: 'licences ZTi Prospection', secret: !!env.CLE_PRIVEE_LICENCE, memoire: !!env.LICENCES, le: maintenant });
