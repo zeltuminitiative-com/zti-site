@@ -50,5 +50,28 @@ t('réponse rejouée 20 min plus tard : refusée par l\'extension', /périmée/.
 t('GET sur verifier : 405', (await fetch(SRV + '/verifier')).status === 405);
 t('action inconnue : 404', (await fetch(SRV + '/effacer', { method: 'POST', body: '{}' })).status === 404);
 
+// ---------------- administration (jetons signés comme le générateur), puis nettoyage des fiches d'essai
+async function jeton(contenu, cle = prive, le = Date.now()) {
+  const d = b64u(new TextEncoder().encode(JSON.stringify({ t: 'admin', le, ...contenu })));
+  return `ZTIA1.${d}.${b64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, cle, new TextEncoder().encode(d)))}`;
+}
+const admin = async (contenu, cle, le) => { const r = await fetch(SRV + '/admin', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jeton: await jeton(contenu, cle, le) }) }); return { statut: r.status, corps: await r.json().catch(() => ({})) }; };
+let a = await admin({ op: 'liste' });
+t('admin : liste (fiche d\'essai présente)', a.statut === 200 && a.corps.fiches.some(f => f.numero === L1 && f.appareil === APP), JSON.stringify(a).slice(0, 300));
+t('admin : autre clé refusée', (await admin({ op: 'liste' }, autre.privateKey)).statut === 403);
+t('admin : jeton périmé refusé', (await admin({ op: 'liste' }, prive, Date.now() - 3 * 60e3)).statut === 403);
+t('admin : préflight CORS (générateur ouvert depuis le disque)', (await fetch(SRV + '/admin', { method: 'OPTIONS', headers: { origin: 'null', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' } })).headers.get('access-control-allow-origin') === '*');
+await admin({ op: 'prolonger', numero: L1, jusqua: '2029-01-31' });
+await admin({ op: 'message', numero: L1, message: 'Message d\'essai' });
+k = await controle(await lic(L1), APP);
+t('admin : prolongation et message vus par l\'extension', k.statut === 'active' && k.jusqua === '2029-01-31' && k.message === 'Message d\'essai', JSON.stringify(k));
+await admin({ op: 'revoquer', numero: L1, revoquee: true });
+t('admin : révocation immédiate', (await controle(await lic(L1), APP)).statut === 'revoquee');
+await admin({ op: 'revoquer', numero: L1, revoquee: false });
+t('admin : révocation annulée', (await controle(await lic(L1), APP)).statut === 'active');
+for (const n of [L1, LIB]) await admin({ op: 'delier', numero: n });
+a = await admin({ op: 'liste' });
+t('nettoyage : fiches d\'essai effacées', a.statut === 200 && !a.corps.fiches.some(f => [L1, LIB].includes(f.numero)), JSON.stringify(a.corps).slice(0, 300));
+
 console.log(`Essai en ligne (${SRV}) : ${ok} réussis, ${ko} échoués.`);
 process.exit(ko ? 1 : 0);
