@@ -1,0 +1,26 @@
+# Service de licences de ZTi Prospection
+
+Adresse : `https://zti-sarl.pages.dev/licence/<action>` (aperçu : `https://corrections-test.zti-sarl.pages.dev/licence/<action>`).
+
+- `POST /licence/activer`, `/licence/verifier`, `/licence/liberer` : corps `{ cle, appareil, version, numero }`,
+  réponse `{ reponse, signature }` signée avec la clé privée des licences (contrat : `docs/serveur-licence.md` de l'extension).
+- `GET /licence/sante` : dit seulement si le secret et la mémoire sont branchés (rien d'autre).
+
+## Réglages Cloudflare (projet zti-sarl, Production ET Aperçu)
+
+- Secret `CLE_PRIVEE_LICENCE` : texte du fichier JWK de la clé privée (placé par ZTi ; jamais dans ce dépôt).
+- Liaison KV `LICENCES` vers l'espace de noms `zti-licences` : une fiche par licence, clé `licence:<numéro>`,
+  `{ appareil, activeLe, vuLe, version, liberee?, libereeLe?, revoquee?, jusqua?, message? }`.
+  On peut y ajouter à la main `jusqua` (prolongation, AAAA-MM-JJ), `message` ou `revoquee: true`.
+
+## Statuts
+
+- `inconnue` : clé non signée par ZTi.
+- `revoquee` : numéro dans `public/etat-licences.txt` (fichier signé fabriqué par le générateur) ou `revoquee` dans la fiche.
+- `liberee` : licence libérée de son poste ; la clé ne sert plus (ZTi fait une nouvelle clé pour le nouveau PC).
+- `appareil-different` : clé faite pour un autre appareil, ou déjà liée à un autre poste.
+- `active` : sinon (avec `jusqua` et `message` de la fiche s'ils existent).
+
+## Essais
+
+- `node licence-serveur/essai-local.mjs "<dossier de l'extension>"` : moteur + vrai code de l'extension (17 essais).
