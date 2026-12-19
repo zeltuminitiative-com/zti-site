@@ -20,7 +20,8 @@ let ok = 0, ko = 0; const t = (n, c, i = '') => { if (c) ok++; else { ko++; cons
 
 // Mémoire KV simulée
 const kv = new Map();
-const LICENCES = { get: async (k, type) => kv.has(k) ? (type === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v) => { kv.set(k, v); } };
+const LICENCES = { get: async (k, type) => kv.has(k) ? (type === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v) => { kv.set(k, v); },
+  delete: async k => { kv.delete(k); }, list: async ({ prefix = '' } = {}) => ({ keys: [...kv.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true }) };
 const env = { CLE_PRIVEE_LICENCE: brut, LICENCES };
 const now = Date.now();
 const APP = 'ESSA-IAPP-AREI', APP2 = 'ESSA-IAUT-REPC';
@@ -74,6 +75,44 @@ t('santé : ne révèle pas le secret', s.secret === true && s.memoire === true 
 const envFaux = { CLE_PRIVEE_LICENCE: JSON.stringify(await crypto.subtle.exportKey('jwk', autre.privateKey)), LICENCES };
 k = await L.controlerEnLigne({ cle: cleA, appareil: APP }, 'verifier', async (url, o) => traiter(new Request(url, { method: 'POST', body: o.body }), envFaux, 'verifier', { lireEtat }), SRV);
 t('faux serveur : refusé par l\'extension', /non signée/.test(k.erreur || ''), JSON.stringify(k));
+
+// ---------------- administration (jetons ZTIA1 signés par le générateur)
+const admin = async (contenu, cle = prive, le = Date.now(), methode = 'POST') => {
+  const jeton = await fabriquer({ t: 'admin', le, ...contenu }, cle, 'ZTIA1');
+  const r = await traiter(new Request(SRV + '/admin', { method: methode, body: methode === 'POST' ? JSON.stringify({ jeton }) : undefined }), env, 'admin', { lireEtat });
+  return { statut: r.status, cors: r.headers.get('access-control-allow-origin'), corps: methode === 'OPTIONS' ? null : await r.json() };
+};
+const cleB = await licence('ZTIP-ESSAI-0010');
+await controle(cleB, APP, 'activer');
+let a = await admin({ op: 'liste' });
+t('admin : liste des fiches + révocations du fichier', a.statut === 200 && a.cors === '*' && a.corps.fiches.some(f => f.numero === 'ZTIP-ESSAI-0010' && f.appareil === APP) && a.corps.revoqueesFichier.includes('ZTIP-ESSAI-0002'), JSON.stringify(a));
+t('admin : préflight CORS', (await admin({}, prive, Date.now(), 'OPTIONS')).statut === 204);
+t('admin : jeton signé par une autre clé refusé', (await admin({ op: 'liste' }, autre.privateKey)).statut === 403);
+t('admin : jeton périmé (3 min) refusé', (await admin({ op: 'liste' }, prive, Date.now() - 3 * 60e3)).statut === 403);
+const sansJeton = await traiter(new Request(SRV + '/admin', { method: 'POST', body: JSON.stringify({ op: 'liste' }) }), env, 'admin', { lireEtat });
+t('admin : sans jeton refusé', sansJeton.status === 403);
+const faux = await fabriquer({ n: 'X', c: 'Atelier Essai', a: APP, d: '2026-01-01', f: '2027-12-31', m: 12 }); // une clé de licence n'est pas un jeton d'administration
+t('admin : clé de licence utilisée comme jeton refusée', (await traiter(new Request(SRV + '/admin', { method: 'POST', body: JSON.stringify({ jeton: faux }) }), env, 'admin', { lireEtat })).status === 403);
+a = await admin({ op: 'prolonger', numero: 'ZTIP-ESSAI-0010', jusqua: '2029-01-31' });
+k = await controle(cleB, APP);
+t('admin : prolongation vue par l\'extension', a.corps.ok && k.statut === 'active' && k.jusqua === '2029-01-31', JSON.stringify(k));
+t('admin : date invalide refusée', (await admin({ op: 'prolonger', numero: 'ZTIP-ESSAI-0010', jusqua: '31/01/2029' })).statut === 400);
+await admin({ op: 'message', numero: 'ZTIP-ESSAI-0010', message: 'Pensez au renouvellement' });
+k = await controle(cleB, APP);
+t('admin : message transmis', k.message === 'Pensez au renouvellement', JSON.stringify(k));
+await admin({ op: 'revoquer', numero: 'ZTIP-ESSAI-0010', revoquee: true });
+k = await controle(cleB, APP);
+t('admin : révocation immédiate', k.statut === 'revoquee', JSON.stringify(k));
+await admin({ op: 'revoquer', numero: 'ZTIP-ESSAI-0010', revoquee: false });
+k = await controle(cleB, APP);
+t('admin : révocation annulée', k.statut === 'active', JSON.stringify(k));
+await controle(cleB, APP, 'liberer');
+t('admin : libérée avant effacement', (await controle(cleB, APP)).statut === 'liberee');
+a = await admin({ op: 'delier', numero: 'ZTIP-ESSAI-0010' });
+k = await controle(cleB, APP, 'activer');
+t('admin : fiche effacée, licence réactivable', a.corps.ok && k.statut === 'active', JSON.stringify(k));
+t('admin : numéro invalide refusé', (await admin({ op: 'message', numero: 'a b', message: 'x' })).statut === 400);
+t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', numero: 'ZTIP-ESSAI-0010' })).statut === 400);
 
 console.log(`Essai local du service de licences : ${ok} réussis, ${ko} échoués.`);
 process.exit(ko ? 1 : 0);
