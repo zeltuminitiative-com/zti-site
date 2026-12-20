@@ -132,13 +132,129 @@ export async function traiterAdmin(requete, env, options = {}) {
 
 // Traitement complet d'une demande. env : { CLE_PRIVEE_LICENCE (secret), LICENCES (KV) } ;
 // options : { clePublique, lireEtat: () => texte du fichier d'état, maintenant }.
+// ---------------------------------------------------------------- vérification de l'e-mail du client (21/12/2026)
+// POST courriel-code     { courriel, appareil, version }       -> un code de 6 chiffres part par e-mail (Brevo) ; réponse { jeton }
+// POST courriel-verifier { courriel, appareil, code, jeton }   -> réponse SIGNÉE { reponse, signature }, comme /verifier :
+//      contenu { courriel, appareil, statut: verifie | faux | expire | trop, le }.
+// Le jeton ne contient ni l'adresse ni le code : { x: fin de validité, n: numéro tiré au hasard } et un HMAC de
+// « courriel|appareil|code|x|n » avec une clé tirée du secret CLE_PRIVEE_LICENCE (rien à ajouter dans Cloudflare
+// pour cela). La mémoire KV ne garde que deux compteurs sans adresse : envois par appareil (1 h), essais par jeton (15 min).
+// Réglages Cloudflare du projet : secret BREVO_API_KEY, variable COURRIEL_EXPEDITEUR (adresse vérifiée chez Brevo),
+// variable COURRIEL_NOM (facultative, « Zèl Tum Initiative (ZTi) » par défaut).
+export const ACTIONS_COURRIEL = ['courriel-code', 'courriel-verifier'];
+export const DUREE_CODE = 15 * 60e3;
+export const ENVOIS_PAR_HEURE = 3;
+export const ESSAIS_PAR_JETON = 5;
+const ORIGINE_EXTENSION = 'chrome-extension://pdmminhibfgglbppnlcbknocmahdflfi';
+const FORMAT_COURRIEL = /^[^\s@<>"'(),;:]{1,64}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,24}$/i;
+export const courrielValide = c => typeof c === 'string' && c.length <= 254 && FORMAT_COURRIEL.test(c);
+
+const enTetesCourriel = requete => {
+  const o = requete.headers.get('origin');
+  return o === ORIGINE_EXTENSION ? { 'access-control-allow-origin': o, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '86400', vary: 'origin' } : {};
+};
+const jsonC = (requete, corps, statut = 200) => new Response(JSON.stringify(corps), {
+  status: statut, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...enTetesCourriel(requete) }
+});
+
+async function cleHmac(secret) {
+  const j = typeof secret === 'string' ? JSON.parse(secret) : secret;
+  const brut = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('zti-courriel-code|' + j.d));
+  return crypto.subtle.importKey('raw', brut, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+const hmac = async (cle, texte) => enB64u(await crypto.subtle.sign('HMAC', cle, new TextEncoder().encode(texte)));
+const egal = (a, b) => { if (a.length !== b.length) return false; let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0; };
+const tirerCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, '0');
+const tirerNumero = () => enB64u(crypto.getRandomValues(new Uint8Array(12)));
+
+export function messageCode(code) {
+  const texte = ['Bonjour,', '', `Voici votre code de vérification pour ZTi Prospection : ${code}`, '',
+    'Il est valable 15 minutes. Saisissez-le dans le programme pour confirmer votre adresse e-mail.', '',
+    'Si vous n\'avez pas demandé ce code, ignorez simplement ce message.', '', 'L\'équipe ZTi', 'Zèl Tum Initiative, Yaoundé'].join('\n');
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;color:#141833;max-width:520px;margin:auto;padding:24px">
+  <p style="margin:0 0 16px">Bonjour,</p><p style="margin:0 0 12px">Voici votre code de vérification pour <b>ZTi Prospection</b> :</p>
+  <p style="font-size:32px;letter-spacing:8px;font-weight:bold;color:#02008A;background:#F4F6FA;border-radius:12px;padding:16px;text-align:center;margin:0 0 16px">${code}</p>
+  <p style="margin:0 0 12px">Il est valable <b>15 minutes</b>. Saisissez-le dans le programme pour confirmer votre adresse e-mail.</p>
+  <p style="margin:0 0 20px;color:#4A5568">Si vous n'avez pas demandé ce code, ignorez simplement ce message.</p>
+  <p style="margin:0">L'équipe ZTi<br><span style="color:#8993B8">Zèl Tum Initiative, Yaoundé</span></p></div>`;
+  return { sujet: 'ZTi Prospection : votre code de vérification', texte, html };
+}
+
+async function envoyerParBrevo(env, courriel, m) {
+  const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST', headers: { 'api-key': env.BREVO_API_KEY, 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ sender: { email: env.COURRIEL_EXPEDITEUR, name: env.COURRIEL_NOM || 'Zèl Tum Initiative (ZTi)' }, to: [{ email: courriel }],
+      subject: m.sujet, textContent: m.texte, htmlContent: m.html, tags: ['zti-prospection-code'] })
+  });
+  return r.ok;
+}
+
+export async function traiterCourriel(requete, env, action, options = {}) {
+  const maintenant = options.maintenant ?? Date.now();
+  if (requete.method === 'OPTIONS') return new Response(null, { status: 204, headers: enTetesCourriel(requete) });
+  if (requete.method !== 'POST') return jsonC(requete, { erreur: 'méthode non permise' }, 405);
+  if (!env.CLE_PRIVEE_LICENCE || !env.LICENCES) return jsonC(requete, { erreur: 'Service pas encore configuré.' }, 503);
+  let corps;
+  try { corps = await requete.json(); } catch (_) { return jsonC(requete, { erreur: 'Demande illisible.' }, 400); }
+  const courriel = String(corps?.courriel || '').trim().toLowerCase();
+  const appareil = String(corps?.appareil || '').trim().toUpperCase();
+  if (!FORMAT_APPAREIL.test(appareil)) return jsonC(requete, { erreur: 'Code de l\'appareil invalide.' }, 400);
+  if (!courrielValide(courriel)) return jsonC(requete, { erreur: 'Adresse e-mail invalide : vérifiez-la (exemple : nom@domaine.cm).' }, 400);
+  let cle;
+  try { cle = await cleHmac(env.CLE_PRIVEE_LICENCE); } catch (_) { return jsonC(requete, { erreur: 'Service mal configuré.' }, 503); }
+
+  if (action === 'courriel-code') {
+    const envoyer = options.envoyerCourriel || ((c, m) => envoyerParBrevo(env, c, m));
+    if (!options.envoyerCourriel && !(env.BREVO_API_KEY && env.COURRIEL_EXPEDITEUR)) return jsonC(requete, { erreur: 'L\'envoi des e-mails n\'est pas encore configuré chez ZTi.' }, 503);
+    const cleEnvois = 'courriel-envois:' + appareil;
+    const envois = (await env.LICENCES.get(cleEnvois, 'json')) || null;
+    const actif = envois && maintenant - envois.debut < 3600e3;
+    if (actif && envois.n >= ENVOIS_PAR_HEURE) {
+      const min = Math.max(1, Math.ceil((envois.debut + 3600e3 - maintenant) / 60e3));
+      return jsonC(requete, { erreur: `Trop de codes demandés pour ce poste : réessayez dans ${min} minute${min > 1 ? 's' : ''}.` }, 429);
+    }
+    const code = tirerCode(), x = maintenant + DUREE_CODE, n = tirerNumero();
+    let parti = false;
+    try { parti = await envoyer(courriel, messageCode(code)); } catch (_) { parti = false; }
+    if (!parti) return jsonC(requete, { erreur: 'Le code n\'a pas pu partir par e-mail : vérifiez l\'adresse ou réessayez plus tard.' }, 502);
+    const suivant = actif ? { debut: envois.debut, n: envois.n + 1 } : { debut: maintenant, n: 1 };
+    await env.LICENCES.put(cleEnvois, JSON.stringify(suivant), { expirationTtl: 3700 });
+    const corpsJeton = texteB64u(JSON.stringify({ x, n }));
+    return jsonC(requete, { jeton: `ZTIC1.${corpsJeton}.${await hmac(cle, [courriel, appareil, code, x, n].join('|'))}` });
+  }
+
+  // courriel-verifier : la réponse est toujours signée (le statut dit le résultat)
+  const signer = async statut => {
+    const reponse = texteB64u(JSON.stringify({ courriel, appareil, statut, le: maintenant }));
+    let clePrivee;
+    try { clePrivee = await clePriveeDepuis(env.CLE_PRIVEE_LICENCE); } catch (_) { return jsonC(requete, { erreur: 'Service mal configuré.' }, 503); }
+    const signature = enB64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, clePrivee, new TextEncoder().encode(reponse)));
+    return jsonC(requete, { reponse, signature });
+  };
+  const morceaux = String(corps?.jeton || '').split('.');
+  let info = null;
+  try { if (morceaux.length === 3 && morceaux[0] === 'ZTIC1') info = JSON.parse(new TextDecoder().decode(deB64u(morceaux[1]))); } catch (_) {}
+  if (!info || typeof info.x !== 'number' || typeof info.n !== 'string' || !/^[A-Za-z0-9_-]{8,40}$/.test(info.n)) return signer('faux');
+  if (maintenant > info.x) return signer('expire');
+  const cleEssais = 'courriel-essais:' + info.n;
+  const essais = Number(await env.LICENCES.get(cleEssais)) || 0;
+  if (essais >= ESSAIS_PAR_JETON) return signer('trop');
+  const code = String(corps?.code || '').replace(/\s/g, '');
+  const bon = /^\d{6}$/.test(code) && egal(await hmac(cle, [courriel, appareil, code, info.x, info.n].join('|')), morceaux[2]);
+  const ttl = Math.max(60, Math.ceil((info.x - maintenant) / 1000) + 60);
+  if (bon) { await env.LICENCES.put(cleEssais, String(ESSAIS_PAR_JETON), { expirationTtl: ttl }); return signer('verifie'); } // code à usage unique
+  await env.LICENCES.put(cleEssais, String(essais + 1), { expirationTtl: ttl });
+  return signer(essais + 1 >= ESSAIS_PAR_JETON ? 'trop' : 'faux');
+}
+
 export async function traiter(requete, env, action, options = {}) {
   const clePublique = options.clePublique || CLE_PUBLIQUE;
   const maintenant = options.maintenant ?? Date.now();
   if (action === 'admin') return traiterAdmin(requete, env, options);
+  if (ACTIONS_COURRIEL.includes(action)) return traiterCourriel(requete, env, action, options);
   if (requete.method === 'GET' && action === 'sante') {
-    // État du service, sans rien révéler : le secret et la mémoire sont-ils branchés ?
-    return json({ service: 'licences ZTi Prospection', secret: !!env.CLE_PRIVEE_LICENCE, memoire: !!env.LICENCES, le: maintenant });
+    // État du service, sans rien révéler : le secret, la mémoire et l'envoi des e-mails sont-ils branchés ?
+    return json({ service: 'licences ZTi Prospection', secret: !!env.CLE_PRIVEE_LICENCE, memoire: !!env.LICENCES, courriel: !!(env.BREVO_API_KEY && env.COURRIEL_EXPEDITEUR), le: maintenant });
   }
   if (!ACTIONS.includes(action)) return json({ erreur: 'action inconnue' }, 404);
   if (requete.method !== 'POST') return json({ erreur: 'méthode non permise' }, 405);
