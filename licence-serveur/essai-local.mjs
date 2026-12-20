@@ -3,7 +3,7 @@
 // La clé privée est lue en mémoire dans le dossier PRIVÉ (hors dépôt), jamais affichée ni écrite.
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { traiter, revocationsDuFichier } from './moteur.js';
+import { traiter, revocationsDuFichier, CLE_PUBLIQUE, DUREE_CODE } from './moteur.js';
 
 const ext = process.argv[2];
 const L = await import(pathToFileURL(ext + '/commun/licence.js').href);
@@ -113,6 +113,71 @@ k = await controle(cleB, APP, 'activer');
 t('admin : fiche effacée, licence réactivable', a.corps.ok && k.statut === 'active', JSON.stringify(k));
 t('admin : numéro invalide refusé', (await admin({ op: 'message', numero: 'a b', message: 'x' })).statut === 400);
 t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', numero: 'ZTIP-ESSAI-0010' })).statut === 400);
+
+// ---------------------------------------------------------------- vérification de l'e-mail (21/12/2026)
+{
+  const partis = [];
+  const envoyerCourriel = async (courriel, m) => { partis.push({ courriel, m }); return true; };
+  const ORIG = 'chrome-extension://pdmminhibfgglbppnlcbknocmahdflfi';
+  const appel = async (action, corps, o = {}) => {
+    const r = await traiter(new Request(SRV + '/' + action, { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIG }, body: JSON.stringify(corps) }), o.env || env, action, { lireEtat, envoyerCourriel: o.sansEnvoi ? undefined : envoyerCourriel, maintenant: o.maintenant });
+    return { statut: r.status, corps: await r.json(), cors: r.headers.get('access-control-allow-origin') };
+  };
+  const pub = await crypto.subtle.importKey('jwk', CLE_PUBLIQUE, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const lire = async c => {
+    if (!c.reponse || !c.signature) return null;
+    const okSig = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(c.signature, 'base64url'), new TextEncoder().encode(c.reponse));
+    return okSig ? JSON.parse(Buffer.from(c.reponse, 'base64url').toString()) : null;
+  };
+  const MAIL = 'atelier@essai.test', APPC = 'ESSA-ICOU-RRIE';
+  let r = await appel('courriel-code', { courriel: MAIL, appareil: APPC, version: '1.4.99' });
+  t('courriel : code envoyé, jeton rendu, CORS de l\'extension', r.statut === 200 && /^ZTIC1\./.test(r.corps.jeton) && r.cors === ORIG, JSON.stringify(r));
+  const code = partis.at(-1)?.m.texte.match(/: (\d{6})/)?.[1];
+  t('courriel : e-mail en français, code de 6 chiffres, 15 minutes, sans tiret long', partis.length === 1 && partis[0].courriel === MAIL && /^\d{6}$/.test(code || '') && /valable 15 minutes/.test(partis[0].m.texte) && partis[0].m.sujet === 'ZTi Prospection : votre code de vérification' && !/—/.test(partis[0].m.texte + partis[0].m.html));
+  t('courriel : le jeton ne contient ni l\'adresse ni le code', !r.corps.jeton.includes(code) && !Buffer.from(r.corps.jeton.split('.')[1], 'base64url').toString().includes('atelier'));
+  const jeton = r.corps.jeton;
+  let v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code: code === '000000' ? '111111' : '000000', jeton })).corps);
+  t('vérifier : code faux -> « faux », réponse signée', v?.statut === 'faux' && v.courriel === MAIL && v.appareil === APPC && Math.abs(v.le - Date.now()) < 60e3, JSON.stringify(v));
+  v = await lire((await appel('courriel-verifier', { courriel: 'autre@essai.test', appareil: APPC, code, jeton })).corps);
+  t('vérifier : bon code mais autre adresse -> « faux »', v?.statut === 'faux');
+  v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: 'ESSA-IAUT-REPC', code, jeton })).corps);
+  t('vérifier : bon code mais autre poste -> « faux »', v?.statut === 'faux');
+  v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code, jeton })).corps);
+  t('vérifier : bon code -> « verifie », signé par ZTi', v?.statut === 'verifie', JSON.stringify(v));
+  v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code, jeton })).corps);
+  t('vérifier : code à usage unique (2e fois refusé)', v?.statut === 'trop', JSON.stringify(v));
+  r = await appel('courriel-code', { courriel: MAIL, appareil: APPC });
+  const code2 = partis.at(-1).m.texte.match(/: (\d{6})/)[1], j2 = r.corps.jeton;
+  v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code: code2, jeton: j2 }, { maintenant: Date.now() + DUREE_CODE + 1000 })).corps);
+  t('vérifier : après 15 minutes -> « expire »', v?.statut === 'expire', JSON.stringify(v));
+  r = await appel('courriel-code', { courriel: MAIL, appareil: APPC });
+  const j3 = r.corps.jeton, c3 = partis.at(-1).m.texte.match(/: (\d{6})/)[1], mauvais = c3 === '123456' ? '654321' : '123456';
+  const statuts = [];
+  for (let i = 0; i < 5; i++) statuts.push((await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code: mauvais, jeton: j3 })).corps))?.statut);
+  v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code: c3, jeton: j3 })).corps);
+  t('vérifier : 5 codes faux -> « trop », même le bon code ensuite', statuts.join(',') === 'faux,faux,faux,faux,trop' && v?.statut === 'trop', statuts.join(',') + ' / ' + v?.statut);
+  r = await appel('courriel-code', { courriel: MAIL, appareil: APPC });
+  t('code : 4e envoi dans l\'heure refusé (3 au plus par poste)', r.statut === 429 && /Trop de codes/.test(r.corps.erreur), JSON.stringify(r));
+  r = await appel('courriel-code', { courriel: MAIL, appareil: APPC }, { maintenant: Date.now() + 3601e3 });
+  t('code : de nouveau possible après une heure', r.statut === 200 && r.corps.jeton);
+  r = await appel('courriel-code', { courriel: 'nom@exemple', appareil: 'ESSA-IVAL-IDEC' });
+  t('code : adresse invalide refusée', r.statut === 400 && /Adresse e-mail invalide/.test(r.corps.erreur));
+  r = await appel('courriel-code', { courriel: MAIL, appareil: 'mauvais' });
+  t('code : code de l\'appareil invalide refusé', r.statut === 400);
+  v = await lire((await appel('courriel-verifier', { courriel: MAIL, appareil: APPC, code: '123456', jeton: 'ZTIC1.abc.def' })).corps);
+  t('vérifier : jeton fabriqué -> « faux »', v?.statut === 'faux');
+  r = await appel('courriel-code', { courriel: MAIL, appareil: 'ESSA-ISAN-SBRE' }, { sansEnvoi: true });
+  t('code : sans Brevo configuré -> erreur claire 503', r.statut === 503 && /pas encore configuré/.test(r.corps.erreur));
+  const enEchec = await traiter(new Request(SRV + '/courriel-code', { method: 'POST', body: JSON.stringify({ courriel: MAIL, appareil: 'ESSA-IECH-ECEE' }) }), env, 'courriel-code', { envoyerCourriel: async () => false });
+  t('code : envoi refusé par le service de courriel -> erreur 502 et rien compté', enEchec.status === 502 && !kv.has('courriel-envois:ESSA-IECH-ECEE'));
+  const opt = await traiter(new Request(SRV + '/courriel-code', { method: 'OPTIONS', headers: { origin: ORIG } }), env, 'courriel-code', {});
+  t('CORS : demande préalable acceptée pour l\'extension', opt.status === 204 && opt.headers.get('access-control-allow-origin') === ORIG);
+  const optAutre = await traiter(new Request(SRV + '/courriel-code', { method: 'OPTIONS', headers: { origin: 'https://exemple.test' } }), env, 'courriel-code', {});
+  t('CORS : autre origine non autorisée', !optAutre.headers.get('access-control-allow-origin'));
+  t('mémoire : aucune adresse ni code gardés', [...kv.entries()].every(([k, val]) => !String(k + val).includes('atelier') && !String(val).includes(code)));
+  const sante = await (await traiter(new Request(SRV + '/sante'), env, 'sante', {})).json();
+  t('santé : indique courriel non configuré ici', sante.courriel === false);
+}
 
 console.log(`Essai local du service de licences : ${ok} réussis, ${ko} échoués.`);
 process.exit(ko ? 1 : 0);

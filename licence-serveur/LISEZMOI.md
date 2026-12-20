@@ -24,3 +24,12 @@ Adresse : `https://zti-sarl.pages.dev/licence/<action>` (aperçu : `https://corr
 ## Essais
 
 - `node licence-serveur/essai-local.mjs "<dossier de l'extension>"` : moteur + vrai code de l'extension (17 essais).
+
+## Vérification de l'e-mail du client (21/12/2026)
+
+- `POST /licence/courriel-code` `{ courriel, appareil, version }` : un code de 6 chiffres part par e-mail (Brevo), valable 15 minutes ; réponse `{ jeton }`. Au plus 3 envois par poste et par heure.
+- `POST /licence/courriel-verifier` `{ courriel, appareil, code, jeton }` : réponse signée par la clé ZTi `{ reponse, signature }`, contenu `{ courriel, appareil, statut, le }`, statut `verifie`, `faux`, `expire` ou `trop` (5 essais faux au plus, code à usage unique).
+- Le jeton ne contient ni l'adresse ni le code (HMAC avec une clé tirée de `CLE_PRIVEE_LICENCE`). La mémoire ne garde que deux compteurs sans adresse.
+- Réglages Cloudflare du projet zti-sarl (Production et Aperçu) : secret `BREVO_API_KEY` (clé Brevo « Licences ZTi », e-mails transactionnels seulement), variable `COURRIEL_EXPEDITEUR` (adresse vérifiée chez Brevo), variable facultative `COURRIEL_NOM`.
+- `GET /licence/sante` indique `courriel: true` quand l'envoi est configuré.
+
