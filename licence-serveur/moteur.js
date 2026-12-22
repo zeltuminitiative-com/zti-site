@@ -247,11 +247,75 @@ export async function traiterCourriel(requete, env, action, options = {}) {
   return signer(essais + 1 >= ESSAIS_PAR_JETON ? 'trop' : 'faux');
 }
 
+// Demande de licence envoyée par l'extension (bouton « Commander une licence ») : POST /licence/demande-licence
+// { appareil, version, duree, texte } -> e-mail à la boîte de ZTi (COURRIEL_EQUIPE, sinon COURRIEL_EXPEDITEUR).
+// Rien n'est gardé, sauf un compteur sans adresse : au plus DEMANDES_PAR_HEURE demandes par appareil et par heure.
+export const DUREES_DEMANDE = { '1m': '1 mois', '3m': '3 mois', '6m': '6 mois', '1a': '1 an', 'illimitee': 'illimitée' };
+export const DEMANDES_PAR_HEURE = 3;
+export const TEXTE_DEMANDE_MAX = 2000;
+const echapper = t => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+export function messageDemande(appareil, duree, texte) {
+  const enClair = DUREES_DEMANDE[duree];
+  const html = `<div style="font-family:Arial,Helvetica,sans-serif;color:#141833;max-width:600px;padding:16px">
+  <p style="margin:0 0 12px;font-weight:bold;color:#02008A">Demande de licence ZTi Prospection (${echapper(enClair)})</p>
+  <pre style="white-space:pre-wrap;font-family:inherit;font-size:14px;background:#F4F6FA;border-radius:10px;padding:14px;margin:0">${echapper(texte)}</pre></div>`;
+  return { sujet: `ZTi Prospection : demande de licence (${enClair}) - ${appareil}`, texte, html };
+}
+// Adresse de réponse : la première adresse du texte, seulement si elle est bien formée.
+export function adresseReponse(texte) {
+  const m = texte.match(/[^\s@<>"'(),;:]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/);
+  const c = m ? m[0].toLowerCase() : '';
+  return courrielValide(c) ? c : '';
+}
+
+export async function traiterDemande(requete, env, options = {}) {
+  const maintenant = options.maintenant ?? Date.now();
+  if (requete.method === 'OPTIONS') return new Response(null, { status: 204, headers: enTetesCourriel(requete) });
+  if (requete.method !== 'POST') return jsonC(requete, { erreur: 'méthode non permise' }, 405);
+  if (!env.LICENCES) return jsonC(requete, { erreur: 'Service pas encore configuré.' }, 503);
+  let corps;
+  try { corps = await requete.json(); } catch (_) { return jsonC(requete, { erreur: 'Demande illisible.' }, 400); }
+  const appareil = String(corps?.appareil || '').trim().toUpperCase();
+  const duree = String(corps?.duree || '');
+  const texte = typeof corps?.texte === 'string' ? corps.texte.replace(/\r\n?/g, '\n').trim() : '';
+  if (!FORMAT_APPAREIL.test(appareil)) return jsonC(requete, { erreur: 'Code de l\'appareil invalide.' }, 400);
+  if (!Object.hasOwn(DUREES_DEMANDE, duree)) return jsonC(requete, { erreur: 'Durée de licence invalide.' }, 400);
+  if (!texte) return jsonC(requete, { erreur: 'Le message de la demande est vide.' }, 400);
+  if (texte.length > TEXTE_DEMANDE_MAX) return jsonC(requete, { erreur: `Le message de la demande est trop long (${TEXTE_DEMANDE_MAX} caractères au plus).` }, 400);
+  const boite = env.COURRIEL_EQUIPE || env.COURRIEL_EXPEDITEUR;
+  if (!options.envoyerCourriel && !(env.BREVO_API_KEY && env.COURRIEL_EXPEDITEUR && boite)) return jsonC(requete, { erreur: 'L\'envoi des e-mails n\'est pas encore configuré chez ZTi.' }, 503);
+  const cleDemandes = 'demandes:' + appareil;
+  const demandes = (await env.LICENCES.get(cleDemandes, 'json')) || null;
+  const actif = demandes && maintenant - demandes.debut < 3600e3;
+  if (actif && demandes.n >= DEMANDES_PAR_HEURE) {
+    const min = Math.max(1, Math.ceil((demandes.debut + 3600e3 - maintenant) / 60e3));
+    return jsonC(requete, { erreur: `Trop de demandes envoyées depuis ce poste : réessayez dans ${min} minute${min > 1 ? 's' : ''}.` }, 429);
+  }
+  const m = messageDemande(appareil, duree, texte);
+  const repondreA = adresseReponse(texte);
+  const envoyer = options.envoyerCourriel || (async (c, mm, r) => {
+    const rep = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST', headers: { 'api-key': env.BREVO_API_KEY, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ sender: { email: env.COURRIEL_EXPEDITEUR, name: env.COURRIEL_NOM || 'Zèl Tum Initiative (ZTi)' }, to: [{ email: c }],
+        ...(r ? { replyTo: { email: r } } : {}), subject: mm.sujet, textContent: mm.texte, htmlContent: mm.html, tags: ['zti-prospection-demande'] })
+    });
+    return rep.ok;
+  });
+  let parti = false;
+  try { parti = await envoyer(boite, m, repondreA); } catch (_) { parti = false; }
+  if (!parti) return jsonC(requete, { erreur: 'La demande n\'a pas pu partir par e-mail : réessayez plus tard.' }, 502);
+  const suivant = actif ? { debut: demandes.debut, n: demandes.n + 1 } : { debut: maintenant, n: 1 };
+  await env.LICENCES.put(cleDemandes, JSON.stringify(suivant), { expirationTtl: 3700 });
+  return jsonC(requete, { ok: true });
+}
+
 export async function traiter(requete, env, action, options = {}) {
   const clePublique = options.clePublique || CLE_PUBLIQUE;
   const maintenant = options.maintenant ?? Date.now();
   if (action === 'admin') return traiterAdmin(requete, env, options);
   if (ACTIONS_COURRIEL.includes(action)) return traiterCourriel(requete, env, action, options);
+  if (action === 'demande-licence') return traiterDemande(requete, env, options);
   if (requete.method === 'GET' && action === 'sante') {
     // État du service, sans rien révéler : le secret, la mémoire et l'envoi des e-mails sont-ils branchés ?
     return json({ service: 'licences ZTi Prospection', secret: !!env.CLE_PRIVEE_LICENCE, memoire: !!env.LICENCES, courriel: !!(env.BREVO_API_KEY && env.COURRIEL_EXPEDITEUR), le: maintenant });
