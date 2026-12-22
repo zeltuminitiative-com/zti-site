@@ -179,5 +179,47 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('santé : indique courriel non configuré ici', sante.courriel === false);
 }
 
+// ---------------------------------------------------------------- demande de licence (22/12/2026)
+{
+  const partis = [];
+  const envoyerCourriel = async (boite, m, repondreA) => { partis.push({ boite, m, repondreA }); return true; };
+  const ORIG = 'chrome-extension://pdmminhibfgglbppnlcbknocmahdflfi';
+  const envD = { ...env, BREVO_API_KEY: 'x', COURRIEL_EXPEDITEUR: 'boite@essai.test' };
+  const demande = async (corps, o = {}) => {
+    const r = await traiter(new Request(SRV + '/demande-licence', { method: o.methode || 'POST', headers: { 'content-type': 'application/json', origin: ORIG }, body: o.methode ? undefined : (typeof corps === 'string' ? corps : JSON.stringify(corps)) }), o.env || envD, 'demande-licence', { envoyerCourriel: o.echec ? async () => false : o.sansEnvoi ? undefined : envoyerCourriel, maintenant: o.maintenant });
+    return { statut: r.status, corps: r.status === 204 ? null : await r.json(), cors: r.headers.get('access-control-allow-origin') };
+  };
+  const APPD = 'ESSA-IDEM-ANDE';
+  const TEXTE = 'DEMANDE DE LICENCE\nClient : Atelier Essai\nE-mail : Atelier@Essai.test\nDurée : 3 mois\n<b>gras</b> & co';
+  let r = await demande({ appareil: APPD, version: '1.4.82', duree: '3m', texte: TEXTE });
+  const p = partis.at(-1);
+  t('demande : envoyée, { ok: true }, CORS de l\'extension', r.statut === 200 && r.corps.ok === true && r.cors === ORIG, JSON.stringify(r));
+  t('demande : à la boîte de ZTi (COURRIEL_EXPEDITEUR par défaut)', p?.boite === 'boite@essai.test');
+  t('demande : objet avec durée en clair et appareil', p?.m.sujet === 'ZTi Prospection : demande de licence (3 mois) - ESSA-IDEM-ANDE', p?.m.sujet);
+  t('demande : texte tel quel, HTML échappé', p?.m.texte === TEXTE && p?.m.html.includes('&lt;b&gt;gras&lt;/b&gt; &amp; co') && !p?.m.html.includes('<b>gras'));
+  t('demande : adresse du client en réponse (Reply-To)', p?.repondreA === 'atelier@essai.test', p?.repondreA);
+  await demande({ appareil: APPD, duree: '1a', texte: 'Sans adresse' });
+  t('demande : sans adresse, pas de Reply-To', partis.at(-1).repondreA === '');
+  await demande({ appareil: APPD, duree: 'illimitee', texte: 'x' });
+  r = await demande({ appareil: APPD, duree: '1m', texte: 'x' });
+  t('demande : 4e dans l\'heure refusée (429)', r.statut === 429 && /Trop de demandes/.test(r.corps.erreur), JSON.stringify(r));
+  r = await demande({ appareil: APPD, duree: '1m', texte: 'x' }, { maintenant: Date.now() + 3601e3 });
+  t('demande : de nouveau possible après une heure', r.statut === 200);
+  t('demande : appareil hors format refusé', (await demande({ appareil: 'BANC-TEST-0001', duree: '1m', texte: 'x' })).statut === 400);
+  t('demande : durée inconnue refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '2a', texte: 'x' })).statut === 400);
+  t('demande : durée « toString » refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: 'toString', texte: 'x' })).statut === 400);
+  t('demande : texte vide refusé', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '1m', texte: '  ' })).statut === 400);
+  t('demande : texte de 2001 caractères refusé', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '1m', texte: 'a'.repeat(2001) })).statut === 400);
+  t('demande : texte de 2000 caractères accepté', (await demande({ appareil: 'ESSA-ILON-GUEE', duree: '6m', texte: 'a'.repeat(2000) })).statut === 200);
+  t('demande : corps illisible refusé', (await demande('{pas du json')).statut === 400);
+  r = await demande({ appareil: 'ESSA-IECH-ECDE', duree: '1m', texte: 'x' }, { echec: true });
+  t('demande : refus du service de courriel -> 502 et rien compté', r.statut === 502 && !kv.has('demandes:ESSA-IECH-ECDE'));
+  r = await demande({ appareil: 'ESSA-ISAN-SBRD', duree: '1m', texte: 'x' }, { sansEnvoi: true, env });
+  t('demande : sans Brevo configuré -> 503', r.statut === 503 && /pas encore configuré/.test(r.corps.erreur));
+  r = await demande(null, { methode: 'OPTIONS' });
+  t('demande : CORS préalable accepté pour l\'extension', r.statut === 204 && r.cors === ORIG);
+  t('demande : rien gardé sauf le compteur', [...kv.keys()].filter(k => k.startsWith('demandes:')).every(k => /^demandes:[A-Z2-9-]+$/.test(k)) && [...kv.entries()].every(([k, val]) => !String(k + val).includes('Atelier') && !String(val).includes('DEMANDE')));
+}
+
 console.log(`Essai local du service de licences : ${ok} réussis, ${ko} échoués.`);
 process.exit(ko ? 1 : 0);
