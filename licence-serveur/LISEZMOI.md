@@ -33,3 +33,8 @@ Adresse : `https://zti-sarl.pages.dev/licence/<action>` (aperçu : `https://corr
 - Réglages Cloudflare du projet zti-sarl (Production et Aperçu) : secret `BREVO_API_KEY` (clé Brevo « Licences ZTi », e-mails transactionnels seulement), variable `COURRIEL_EXPEDITEUR` (adresse vérifiée chez Brevo), variable facultative `COURRIEL_NOM`.
 - `GET /licence/sante` indique `courriel: true` quand l'envoi est configuré.
 
+## Postes en version d'essai (23/12/2026)
+
+- `POST /licence/essai` `{ appareil, version, depuis, client?, whatsapp?, courriel? }` : déclaré au démarrage puis une fois par jour, sans licence. `depuis` = début de l'essai (millisecondes). Réponse signée `{ reponse, signature }`, contenu `{ appareil, statut: 'essai', depuis, le, cle? }` ; `cle` est la licence livrée par ZTi, à valider comme une clé saisie puis à activer (`/activer`), ce qui retire le poste des essais.
+- Administration : `liste` renvoie aussi `essais` ; `livrer` `{ appareil, cle }` ; `oublier` `{ appareil }`.
+- Mémoire `essai:<appareil>` et `livraison:<appareil>`, effacées à l'activation ou après 120 jours sans nouvelles. Au plus 20 nouveaux postes par heure et par adresse Internet.
