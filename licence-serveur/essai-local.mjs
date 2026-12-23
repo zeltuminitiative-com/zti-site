@@ -45,6 +45,7 @@ t('fichier d\'état : révocation lue', (await revocationsDuFichier(etat)).inclu
 t('fichier d\'état faux : ignoré', (await revocationsDuFichier(await fabriquer({ t: 'etat', le: now, revoquees: ['X'] }, autre.privateKey, 'ZTIE1'))).length === 0);
 let k = await controle(cleA, APP, 'activer');
 t('licence active : réponse signée acceptée par l\'extension', k.statut === 'active' && !k.erreur, JSON.stringify(k));
+{ const g = JSON.parse(kv.get('licence:ZTIP-ESSAI-0001')); t('type et dates donnés au serveur par le programme', g.debut === '2026-01-01' && g.fin === '2027-12-31' && g.mois === 12 && g.client === 'Atelier Essai', JSON.stringify(g)); }
 t('activation notée dans la mémoire', JSON.parse(kv.get('licence:ZTIP-ESSAI-0001')).appareil === APP);
 k = await controle(cleA, APP);
 t('vérification du lendemain : active', k.statut === 'active', JSON.stringify(k));
@@ -244,7 +245,7 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('demande : sans Brevo configuré -> 503', r.statut === 503 && /pas encore configuré/.test(r.corps.erreur));
   r = await demande(null, { methode: 'OPTIONS' });
   t('demande : CORS préalable accepté pour l\'extension', r.statut === 204 && r.cors === ORIG);
-  t('demande : rien gardé sauf le compteur', [...kv.keys()].filter(k => k.startsWith('demandes:')).every(k => /^demandes:[A-Z2-9-]+$/.test(k)) && [...kv.entries()].every(([k, val]) => !String(k + val).includes('Atelier') && !String(val).includes('DEMANDE')));
+  t('demande : rien gardé sauf le compteur', [...kv.keys()].filter(k => k.startsWith('demandes:')).every(k => /^demandes:[A-Z2-9-]+$/.test(k)) && [...kv.entries()].filter(([k]) => !k.startsWith('licence:')).every(([k, val]) => !String(k + val).includes('Atelier') && !String(val).includes('DEMANDE')));
 }
 
 // ---------------------------------------------------------------- postes en version d'essai
