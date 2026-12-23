@@ -232,8 +232,11 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('demande : de nouveau possible après une heure', r.statut === 200);
   await demande({ appareil: 'ESSA-ICIN-QANS', duree: '5a', texte: 'x' });
   t('demande : 5 ans acceptés, en clair dans l\'objet', /\(5 ans\) - ESSA-ICIN-QANS$/.test(partis.at(-1).m.sujet), partis.at(-1).m.sujet);
+  await demande({ appareil: 'ESSA-IVIN-GTQA', duree: '2a', texte: 'x' }); const o24 = partis.at(-1).m.sujet; await demande({ appareil: 'ESSA-IVIN-GTQA', duree: '1a', texte: 'x' });
+  t('demande : 24 mois et 12 mois en clair dans l\'objet', /\(24 mois\)/.test(o24) && /\(12 mois\)/.test(partis.at(-1).m.sujet), o24);
+  t('demande : durées gratuites jamais commandables', (await demande({ appareil: 'ESSA-IGRA-TUIT', duree: 'j7', texte: 'x' })).statut === 400 && (await demande({ appareil: 'ESSA-IGRA-TUIT', duree: 'j30', texte: 'x' })).statut === 400);
   t('demande : appareil hors format refusé', (await demande({ appareil: 'BANC-TEST-0001', duree: '1m', texte: 'x' })).statut === 400);
-  t('demande : durée inconnue refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '2a', texte: 'x' })).statut === 400);
+  t('demande : durée inconnue refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '9a', texte: 'x' })).statut === 400);
   t('demande : durée « toString » refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: 'toString', texte: 'x' })).statut === 400);
   t('demande : texte vide refusé', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '1m', texte: '  ' })).statut === 400);
   t('demande : texte de 2001 caractères refusé', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '1m', texte: 'a'.repeat(2001) })).statut === 400);
