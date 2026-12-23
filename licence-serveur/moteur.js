@@ -67,7 +67,7 @@ export function decider({ action, licence, appareil, fiche, revoquees, maintenan
 // POST /licence/admin, corps { jeton: "ZTIA1.<{ t:'admin', op, le, numero?, jusqua?, message?, revoquee? }>.<signature> }".
 // Seul le détenteur de la clé privée (le générateur de licences de ZTi) peut signer : pas de mot de passe.
 // Jeton valable 2 minutes (une demande captée ne peut pas être rejouée plus tard).
-// op : liste | prolonger | message | revoquer | delier.
+// op : liste | prolonger | message | revoquer | delier | livrer | oublier (postes en essai : appareil, cle).
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '86400' };
 const jsonCors = (corps, statut = 200) => new Response(JSON.stringify(corps), {
   status: statut, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS }
@@ -99,7 +99,21 @@ export async function traiterAdmin(requete, env, options = {}) {
     } while (curseur);
     let revoquees = [];
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
-    return jsonCors({ fiches, revoqueesFichier: revoquees, le: maintenant });
+    return jsonCors({ fiches, essais: await listerEssais(env), revoqueesFichier: revoquees, le: maintenant });
+  }
+  // Postes en version d'essai : livrer la licence au poste (sans clé à recopier), ou oublier le poste.
+  if (c.op === 'livrer' || c.op === 'oublier') {
+    const appareil = String(c.appareil || '').trim().toUpperCase();
+    if (!FORMAT_APPAREIL.test(appareil)) return jsonCors({ erreur: 'code de l\'appareil invalide' }, 400);
+    if (c.op === 'oublier') { await oublierEssai(env, appareil); return jsonCors({ ok: true, oublie: appareil }); }
+    const l = lireJeton(c.cle, 'ZTIP1');
+    if (!l || !(await verifier(clePublique, l.donnees, l.signature)) || l.contenu?.a !== appareil) return jsonCors({ erreur: 'cette clé n\'est pas faite pour ce poste' }, 400);
+    const f = await env.LICENCES.get('essai:' + appareil, 'json');
+    if (!f) return jsonCors({ erreur: 'ce poste n\'est pas connu du serveur en version d\'essai : envoyez la clé au client par WhatsApp' }, 404);
+    // La clé est rangée à part : une déclaration du poste au même moment ne peut pas l'écraser.
+    await env.LICENCES.put('livraison:' + appareil, String(c.cle).replace(/\s+/g, ''), { expirationTtl: GARDE_ESSAI_S });
+    await garderEssai(env, appareil, { ...f, livree: l.contenu.n });
+    return jsonCors({ ok: true, livree: l.contenu.n });
   }
 
   const numero = String(c.numero || '').trim().toUpperCase();
@@ -311,12 +325,77 @@ export async function traiterDemande(requete, env, options = {}) {
   return jsonC(requete, { ok: true });
 }
 
+// ---------------------------------------------------------------- postes en version d'essai (23/12/2026)
+// POST /licence/essai { appareil, version, depuis, client?, whatsapp?, courriel? } : le poste en essai se déclare
+// (au démarrage, puis une fois par jour). Réponse SIGNÉE { reponse, signature }, contenu
+// { appareil, statut: 'essai', depuis, le, cle? } ; cle = licence livrée par ZTi, à valider comme une clé saisie.
+// Mémoire « essai:<appareil> » : { depuis, vuLe, version, client?, whatsapp?, courriel?, livree? } ; « livraison:<appareil> » : la clé
+// livrée. Effacées à l'activation d'une licence sur ce poste, ou après 120 jours sans nouvelles. La fiche est aussi
+// dans les métadonnées, pour lister sans relire chaque fiche.
+export const GARDE_ESSAI_S = 120 * 24 * 3600;
+export const NOUVEAUX_ESSAIS_PAR_HEURE = 20; // par adresse Internet
+const propre = (v, max) => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
+
+async function garderEssai(env, appareil, f) {
+  await env.LICENCES.put('essai:' + appareil, JSON.stringify(f), { expirationTtl: GARDE_ESSAI_S, metadata: f });
+}
+const oublierEssai = (env, appareil) => Promise.all(['essai:', 'livraison:'].map(p => env.LICENCES.delete(p + appareil)));
+async function listerEssais(env) {
+  const l = []; let curseur;
+  do {
+    const page = await env.LICENCES.list({ prefix: 'essai:', cursor: curseur });
+    for (const k of page.keys) if (k.metadata) l.push({ appareil: k.name.slice(6), ...k.metadata });
+    curseur = page.list_complete ? null : page.cursor;
+  } while (curseur);
+  return l;
+}
+// Compteur par adresse Internet dans le cache de Cloudflare : l'adresse n'est pas gardée dans la mémoire.
+async function limiteurCache(requete) {
+  try {
+    const cle = new Request('https://zti-sarl.pages.dev/licence/limite-essai/' + encodeURIComponent(requete.headers.get('cf-connecting-ip') || 'inconnue'));
+    const r = await caches.default.match(cle), n = r ? Number(await r.text()) || 0 : 0;
+    if (n >= NOUVEAUX_ESSAIS_PAR_HEURE) return false;
+    await caches.default.put(cle, new Response(String(n + 1), { headers: { 'cache-control': 'max-age=3600' } }));
+  } catch (_) {}
+  return true;
+}
+
+export async function traiterEssai(requete, env, options = {}) {
+  const maintenant = options.maintenant ?? Date.now();
+  if (requete.method === 'OPTIONS') return new Response(null, { status: 204, headers: enTetesCourriel(requete) });
+  if (requete.method !== 'POST') return jsonC(requete, { erreur: 'méthode non permise' }, 405);
+  if (!env.CLE_PRIVEE_LICENCE || !env.LICENCES) return jsonC(requete, { erreur: 'Service pas encore configuré.' }, 503);
+  let corps;
+  try { corps = await requete.json(); } catch (_) { return jsonC(requete, { erreur: 'Demande illisible.' }, 400); }
+  const appareil = String(corps?.appareil || '').trim().toUpperCase();
+  if (!FORMAT_APPAREIL.test(appareil)) return jsonC(requete, { erreur: 'Code de l\'appareil invalide.' }, 400);
+  const fiche = await env.LICENCES.get('essai:' + appareil, 'json');
+  if (!fiche && !(await (options.limiteur || limiteurCache)(requete))) return jsonC(requete, { erreur: 'Trop de postes déclarés : réessayez plus tard.' }, 429);
+  const annonce = Number(corps?.depuis);
+  const debut = annonce > maintenant - 400 * UN_JOUR && annonce <= maintenant ? Math.floor(annonce) : maintenant;
+  const courriel = propre(corps?.courriel, 120).toLowerCase(), whatsapp = String(corps?.whatsapp ?? '').replace(/\D/g, '').slice(0, 15);
+  const infos = { version: propre(corps?.version, 20), client: propre(corps?.client, 80), whatsapp: whatsapp.length >= 8 ? whatsapp : '', courriel: courrielValide(courriel) ? courriel : '' };
+  for (const k of Object.keys(infos)) if (!infos[k]) delete infos[k]; // un champ absent ne vide pas ce qui est connu
+  const depuis = Math.min(fiche?.depuis || debut, debut); // réinstaller ne rajeunit pas l'essai
+  const change = !!fiche && (Object.keys(infos).some(k => infos[k] !== fiche[k]) || depuis !== fiche.depuis);
+  // Peu d'écritures : une par demi-journée ; un changement compte tout de suite si le client était inconnu, sinon après 1 h.
+  if (!fiche || maintenant - fiche.vuLe >= UN_JOUR / 2 || (change && ((infos.client && !fiche.client) || maintenant - fiche.vuLe >= 3600e3)))
+    await garderEssai(env, appareil, { ...(fiche || {}), ...infos, depuis, vuLe: maintenant });
+  const cle = fiche ? await env.LICENCES.get('livraison:' + appareil) : null;
+  const reponse = texteB64u(JSON.stringify({ appareil, statut: 'essai', depuis, le: maintenant, ...(cle ? { cle } : {}) }));
+  let clePrivee;
+  try { clePrivee = await clePriveeDepuis(env.CLE_PRIVEE_LICENCE); } catch (_) { return jsonC(requete, { erreur: 'Service mal configuré.' }, 503); }
+  const signature = enB64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, clePrivee, new TextEncoder().encode(reponse)));
+  return jsonC(requete, { reponse, signature });
+}
+
 export async function traiter(requete, env, action, options = {}) {
   const clePublique = options.clePublique || CLE_PUBLIQUE;
   const maintenant = options.maintenant ?? Date.now();
   if (action === 'admin') return traiterAdmin(requete, env, options);
   if (ACTIONS_COURRIEL.includes(action)) return traiterCourriel(requete, env, action, options);
   if (action === 'demande-licence') return traiterDemande(requete, env, options);
+  if (action === 'essai') return traiterEssai(requete, env, options);
   if (requete.method === 'GET' && action === 'sante') {
     // État du service, sans rien révéler : le secret, la mémoire et l'envoi des e-mails sont-ils branchés ?
     return json({ service: 'licences ZTi Prospection', secret: !!env.CLE_PRIVEE_LICENCE, memoire: !!env.LICENCES, courriel: !!(env.BREVO_API_KEY && env.COURRIEL_EXPEDITEUR), le: maintenant });
@@ -344,6 +423,7 @@ export async function traiter(requete, env, action, options = {}) {
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
     decision = decider({ action, licence: j.contenu, appareil, fiche, revoquees, maintenant, version });
     if (decision.ecrire) await env.LICENCES.put(cleMemoire, JSON.stringify(decision.ecrire));
+    if (action === 'activer' && decision.statut === 'active') await oublierEssai(env, appareil); // le poste n'est plus en essai
   }
 
   const reponse = texteB64u(JSON.stringify({
