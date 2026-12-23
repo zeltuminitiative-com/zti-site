@@ -5,7 +5,7 @@
 // Contrat complet : docs/serveur-licence.md de l'extension.
 //
 // Ce que le serveur garde (mémoire Cloudflare KV « LICENCES », clé « licence:<numéro> ») :
-//   { appareil, activeLe, vuLe, version, liberee?, libereeLe?, revoquee?, jusqua?, message? }
+//   { appareil, client, debut, fin, mois?, jours?, activeLe, vuLe, version, liberee?, libereeLe?, revoquee?, jusqua?, message? }
 // Les révocations viennent du fichier signé /etat-licences.txt (fabriqué par le générateur de ZTi) ; une révocation
 // peut aussi être notée à la main dans la mémoire (revoquee: true).
 
@@ -56,10 +56,12 @@ export function decider({ action, licence, appareil, fiche, revoquees, maintenan
   if (fiche?.liberee) return { statut: 'liberee', message: 'Licence libérée : demandez une nouvelle clé à ZTi.', ecrire: null };
   if (licence.a !== appareil || (fiche?.appareil && fiche.appareil !== appareil)) return { statut: 'appareil-different', message: '', ecrire: null };
   if (action === 'liberer') return { statut: 'liberee', message: '', ecrire: { ...(fiche || {}), appareil, liberee: true, libereeLe: maintenant } };
-  const aEcrire = !fiche || !fiche.vuLe || maintenant - fiche.vuLe >= UN_JOUR / 2 || fiche.version !== version;
+  // Type et dates lus dans la clé signée envoyée par le programme : la Gestion affiche le temps restant sans le registre.
+  const dates = { client: licence.c, debut: licence.d, fin: licence.f, ...(licence.j ? { jours: licence.j } : { mois: licence.m }) };
+  const aEcrire = !fiche || !fiche.vuLe || fiche.fin !== licence.f || maintenant - fiche.vuLe >= UN_JOUR / 2 || fiche.version !== version;
   return {
     statut: 'active', jusqua: fiche?.jusqua || null, message: fiche?.message || '',
-    ecrire: aEcrire ? { ...(fiche || {}), appareil, activeLe: fiche?.activeLe || maintenant, vuLe: maintenant, version } : null
+    ecrire: aEcrire ? { ...(fiche || {}), ...dates, appareil, activeLe: fiche?.activeLe || maintenant, vuLe: maintenant, version } : null
   };
 }
 
