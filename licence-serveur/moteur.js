@@ -99,7 +99,7 @@ export async function traiterAdmin(requete, env, options = {}) {
     } while (curseur);
     let revoquees = [];
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
-    return jsonCors({ fiches, essais: await listerEssais(env), revoqueesFichier: revoquees, le: maintenant });
+    return jsonCors({ fiches, essais: (await listerEssais(env)).filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)), revoqueesFichier: revoquees, le: maintenant });
   }
   // Postes en version d'essai : livrer la licence au poste (sans clé à recopier), ou oublier le poste.
   if (c.op === 'livrer' || c.op === 'oublier') {
@@ -265,7 +265,7 @@ export async function traiterCourriel(requete, env, action, options = {}) {
 // { appareil, version, duree, texte } -> e-mail à la boîte de ZTi (COURRIEL_EQUIPE, sinon COURRIEL_EXPEDITEUR).
 // Rien n'est gardé, sauf un compteur sans adresse : au plus DEMANDES_PAR_HEURE demandes par appareil et par heure.
 export const DUREES_DEMANDE = { '1a': '12 mois', '2a': '24 mois', '5a': '5 ans', // durées payantes, seules proposées au client
-  '1m': '1 mois', '3m': '3 mois', '6m': '6 mois', 'illimitee': 'illimitée' }; // gardées pour les versions 1.4.82 et 1.4.83
+  '1m': '1 mois', '3m': '3 mois', '6m': '6 mois', 'illimitee': '5 ans' }; // gardées pour les versions 1.4.82 et 1.4.83 (l'illimitée est devenue 5 ans)
 export const DEMANDES_PAR_HEURE = 3;
 export const TEXTE_DEMANDE_MAX = 2000;
 const echapper = t => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -379,9 +379,10 @@ export async function traiterEssai(requete, env, options = {}) {
   const depuis = Math.min(fiche?.depuis || debut, debut); // réinstaller ne rajeunit pas l'essai
   const change = !!fiche && (Object.keys(infos).some(k => infos[k] !== fiche[k]) || depuis !== fiche.depuis);
   // Peu d'écritures : une par demi-journée ; un changement compte tout de suite si le client était inconnu, sinon après 1 h.
-  if (!fiche || maintenant - fiche.vuLe >= UN_JOUR / 2 || (change && ((infos.client && !fiche.client) || maintenant - fiche.vuLe >= 3600e3)))
-    await garderEssai(env, appareil, { ...(fiche || {}), ...infos, depuis, vuLe: maintenant });
+  // Licence livrée : rien n'est réécrit, car le poste l'active aussitôt et l'effacement qui suit pourrait se perdre.
   const cle = fiche ? await env.LICENCES.get('livraison:' + appareil) : null;
+  if (!cle && (!fiche || maintenant - fiche.vuLe >= UN_JOUR / 2 || (change && ((infos.client && !fiche.client) || maintenant - fiche.vuLe >= 3600e3))))
+    await garderEssai(env, appareil, { ...(fiche || {}), ...infos, depuis, vuLe: maintenant });
   const reponse = texteB64u(JSON.stringify({ appareil, statut: 'essai', depuis, le: maintenant, ...(cle ? { cle } : {}) }));
   let clePrivee;
   try { clePrivee = await clePriveeDepuis(env.CLE_PRIVEE_LICENCE); } catch (_) { return jsonC(requete, { erreur: 'Service mal configuré.' }, 503); }

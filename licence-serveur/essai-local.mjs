@@ -179,29 +179,24 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('santé : indique courriel non configuré ici', sante.courriel === false);
 }
 
-// ---------------------------------------------------------------- licence rendue illimitée (23/12/2026)
+// ---------------------------------------------------------------- licence passée à 5 ans (23/12/2026)
 {
   const N = 'ZTIP-ESSAI-ILLI', AP = 'ESSA-IILL-IMIT', j = ms => new Date(ms).toLocaleDateString('fr-CA');
   const c12 = await fabriquer({ n: N, c: 'Atelier Essai', a: AP, d: j(now - 864e5), f: j(now + 364 * 864e5), m: 12, e: now });
   const etat = async (k, quand = Date.now()) => L.etatLicence({ cle: c12, appareil: AP, controle: { ...k, le: quand }, cleLe: quand }, quand, SRV);
   let k = await controle(c12, AP, 'activer'), e = await etat(k);
-  t('illimitée : au départ, 12 mois avec une date de fin', e.valide && !e.illimitee && !!e.fin, JSON.stringify(e));
+  t('5 ans : au départ, 12 mois avec une date de fin', e.valide && !e.illimitee && !!e.fin, JSON.stringify(e));
   const cinq = j(now + 1826 * 864e5);
   await admin({ op: 'prolonger', numero: N, jusqua: cinq });
   k = await controle(c12, AP); e = await etat(k);
   t('5 ans : la clé de 12 mois va jusqu\'à 5 ans sans nouvelle clé', e.valide && !e.illimitee && e.fin === cinq, JSON.stringify(e));
   t('5 ans : valable après 4 ans, expirée après 6 ans', (await etat(k, now + 1460 * 864e5)).valide && (await etat(k, now + 2190 * 864e5)).raison === 'expiree');
-  await admin({ op: 'prolonger', numero: N, jusqua: L.FIN_ILLIMITEE });
-  k = await controle(c12, AP); e = await etat(k);
-  t('illimitée : le poste passe en illimité sans nouvelle clé', e.valide && e.illimitee === true && e.fin === null, JSON.stringify(e));
-  e = await etat(k, now + 3 * 365 * 864e5);
-  t('illimitée : toujours valable 3 ans après', e.valide && e.illimitee === true, JSON.stringify(e));
   await admin({ op: 'revoquer', numero: N, revoquee: true });
-  t('illimitée : reste révocable', !(await etat(await controle(c12, AP))).valide);
+  t('5 ans : reste révocable', !(await etat(await controle(c12, AP))).valide);
   await admin({ op: 'revoquer', numero: N, revoquee: false }); await admin({ op: 'prolonger', numero: N, jusqua: null });
   k = await controle(c12, AP); e = await etat(k);
-  t('illimité retiré : date de la clé revenue', e.valide && !e.illimitee && e.fin === j(now + 364 * 864e5), JSON.stringify(e));
-  t('illimité retiré : expirée après 12 mois', (await etat(k, now + 400 * 864e5)).raison === 'expiree');
+  t('5 ans retirés : date de la clé revenue', e.valide && !e.illimitee && e.fin === j(now + 364 * 864e5), JSON.stringify(e));
+  t('5 ans retirés : expirée après 12 mois', (await etat(k, now + 400 * 864e5)).raison === 'expiree');
 }
 
 // ---------------------------------------------------------------- demande de licence (22/12/2026)
@@ -226,6 +221,7 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   await demande({ appareil: APPD, duree: '1a', texte: 'Sans adresse' });
   t('demande : sans adresse, pas de Reply-To', partis.at(-1).repondreA === '');
   await demande({ appareil: APPD, duree: 'illimitee', texte: 'x' });
+  t('demande : ancienne « illimitée » reçue comme 5 ans', /\(5 ans\)/.test(partis.at(-1).m.sujet), partis.at(-1).m.sujet);
   r = await demande({ appareil: APPD, duree: '1m', texte: 'x' });
   t('demande : 4e dans l\'heure refusée (429)', r.statut === 429 && /Trop de demandes/.test(r.corps.erreur), JSON.stringify(r));
   r = await demande({ appareil: APPD, duree: '1m', texte: 'x' }, { maintenant: Date.now() + 3601e3 });
@@ -277,8 +273,10 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('livrer : acceptée', (await adm({ op: 'livrer', appareil: A, cle })).j.livree === 'ZTIP-ESSAI-0100');
   e = await vu(); t('livrer : la liste le montre sans donner la clé', e.livree === 'ZTIP-ESSAI-0100' && !JSON.stringify(e).includes('ZTIP1.'));
   r = await post({ appareil: A }); t('le poste reçoit sa licence', r.c.cle === cle && (await L.signatureValide(r.c.cle)));
+  const av = kv.get('essai:' + A); await post({ appareil: A, version: '9' }, { le: T0 + 5 * J }); t('licence livrée : le poste n\'est plus réécrit', kv.get('essai:' + A) === av);
   k = await controle(r.c.cle, A, 'activer');
   t('licence activée : le poste n\'est plus en essai', k.statut === 'active' && !(await vu()) && !kv.has('livraison:' + A), JSON.stringify(k));
+  kv.set('essai:' + A, av); metas.set('essai:' + A, JSON.parse(av)); t('effacement perdu : poste sous licence absent des essais', !(await vu())); kv.delete('licence:ZTIP-ESSAI-0100');
   await post({ appareil: A }); await adm({ op: 'oublier', appareil: A }); t('oublier : poste retiré', !(await vu()));
   permis = false; t('trop de nouveaux postes : 429, rien écrit', (await post({ appareil: A })).statut === 429 && !kv.has('essai:' + A)); permis = true;
   t('essai : code invalide et corps illisible refusés', (await post({ appareil: 'x' })).statut === 400 && (await post('{')).statut === 400);
