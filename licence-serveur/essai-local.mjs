@@ -19,9 +19,9 @@ async function fabriquer(contenu, cle = prive, prefixe = 'ZTIP1') {
 let ok = 0, ko = 0; const t = (n, c, i = '') => { if (c) ok++; else { ko++; console.log('ÉCHEC', n, i); } };
 
 // Mémoire KV simulée
-const kv = new Map();
-const LICENCES = { get: async (k, type) => kv.has(k) ? (type === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v) => { kv.set(k, v); },
-  delete: async k => { kv.delete(k); }, list: async ({ prefix = '' } = {}) => ({ keys: [...kv.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true }) };
+const kv = new Map(), metas = new Map();
+const LICENCES = { get: async (k, type) => kv.has(k) ? (type === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v, o) => { kv.set(k, v); metas.set(k, o?.metadata); },
+  delete: async k => { kv.delete(k); }, list: async ({ prefix = '' } = {}) => ({ keys: [...kv.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name, ...(metas.get(name) ? { metadata: metas.get(name) } : {}) })), list_complete: true }) };
 const env = { CLE_PRIVEE_LICENCE: brut, LICENCES };
 const now = Date.now();
 const APP = 'ESSA-IAPP-AREI', APP2 = 'ESSA-IAUT-REPC';
@@ -249,6 +249,42 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   r = await demande(null, { methode: 'OPTIONS' });
   t('demande : CORS préalable accepté pour l\'extension', r.statut === 204 && r.cors === ORIG);
   t('demande : rien gardé sauf le compteur', [...kv.keys()].filter(k => k.startsWith('demandes:')).every(k => /^demandes:[A-Z2-9-]+$/.test(k)) && [...kv.entries()].every(([k, val]) => !String(k + val).includes('Atelier') && !String(val).includes('DEMANDE')));
+}
+
+// ---------------------------------------------------------------- postes en version d'essai
+{
+  const A = 'ESSA-IPST-EENE', J = 864e5, T0 = Date.now();
+  let permis = true;
+  const post = async (corps, o = {}) => { const r = await traiter(new Request(SRV + '/essai', { method: o.methode || 'POST', body: o.methode ? undefined : typeof corps === 'string' ? corps : JSON.stringify(corps) }), env, 'essai', { maintenant: o.le, limiteur: async () => permis }); const j = r.status === 204 ? {} : await r.json(); return { statut: r.status, j, c: j.reponse ? JSON.parse(Buffer.from(j.reponse, 'base64url').toString()) : null }; };
+  const adm = async c => { const r = await traiter(new Request(SRV + '/admin', { method: 'POST', body: JSON.stringify({ jeton: await fabriquer({ t: 'admin', le: Date.now(), ...c }, c.faux ? autre.privateKey : prive, 'ZTIA1') }) }), env, 'admin', { lireEtat }); return { statut: r.status, j: await r.json() }; };
+  const vu = async () => (await adm({ op: 'liste' })).j.essais.find(e => e.appareil === A);
+  let r = await post({ appareil: A, version: '1.4.90', depuis: T0 - 2 * J });
+  const pub = await crypto.subtle.importKey('jwk', CLE_PUBLIQUE, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  t('essai : déclaré, réponse signée', r.c?.statut === 'essai' && r.c.appareil === A && await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(r.j.signature, 'base64url'), Buffer.from(r.j.reponse)), JSON.stringify(r));
+  t('essai : visible dans la liste, avec son début', (await vu())?.depuis === T0 - 2 * J && !(await vu()).client, JSON.stringify(await vu()));
+  await post({ appareil: A, version: '1.4.90', depuis: T0, client: 'Atelier Essai\n', whatsapp: '+237 6 90 00 00 01', courriel: 'A@essai.test' });
+  let e = await vu();
+  t('essai : client noté dès qu\'il est connu', e.client === 'Atelier Essai' && e.whatsapp === '237690000001' && e.courriel === 'a@essai.test', JSON.stringify(e));
+  t('essai : réinstaller ne rajeunit pas l\'essai', e.depuis === T0 - 2 * J);
+  const avant = kv.get('essai:' + A); await post({ appareil: A, version: '1.4.90', depuis: T0 });
+  t('essai : pas d\'écriture inutile', kv.get('essai:' + A) === avant);
+  await post({ appareil: A, version: '1.4.91' }, { le: T0 + J });
+  e = await vu(); t('essai : revu le lendemain, infos gardées', e.vuLe === T0 + J && e.version === '1.4.91' && e.client === 'Atelier Essai');
+  const cle = await licence('ZTIP-ESSAI-0100', A);
+  t('livrer : clé d\'un autre poste refusée', (await adm({ op: 'livrer', appareil: A, cle: cleA })).statut === 400);
+  t('livrer : poste inconnu, message clair', /WhatsApp/.test((await adm({ op: 'livrer', appareil: APP2, cle: await licence('ZTIP-ESSAI-0101', APP2) })).j.erreur));
+  t('livrer : demande non signée par ZTi refusée', (await adm({ op: 'livrer', appareil: A, cle, faux: 1 })).statut === 403);
+  t('livrer : acceptée', (await adm({ op: 'livrer', appareil: A, cle })).j.livree === 'ZTIP-ESSAI-0100');
+  e = await vu(); t('livrer : la liste le montre sans donner la clé', e.livree === 'ZTIP-ESSAI-0100' && !JSON.stringify(e).includes('ZTIP1.'));
+  r = await post({ appareil: A }); t('le poste reçoit sa licence', r.c.cle === cle && (await L.signatureValide(r.c.cle)));
+  k = await controle(r.c.cle, A, 'activer');
+  t('licence activée : le poste n\'est plus en essai', k.statut === 'active' && !(await vu()) && !kv.has('livraison:' + A), JSON.stringify(k));
+  await post({ appareil: A }); await adm({ op: 'oublier', appareil: A }); t('oublier : poste retiré', !(await vu()));
+  permis = false; t('trop de nouveaux postes : 429, rien écrit', (await post({ appareil: A })).statut === 429 && !kv.has('essai:' + A)); permis = true;
+  t('essai : code invalide et corps illisible refusés', (await post({ appareil: 'x' })).statut === 400 && (await post('{')).statut === 400);
+  await post({ appareil: A, depuis: T0 + 9 * J, client: 'x'.repeat(500), courriel: 'faux', whatsapp: '12' }); e = await vu();
+  t('essai : valeurs fausses écartées', e.depuis <= Date.now() && e.client.length === 80 && !e.courriel && !e.whatsapp && JSON.stringify(e).length < 1000, JSON.stringify(e).slice(0, 200));
+  t('essai : GET refusé, OPTIONS accepté', (await post(null, { methode: 'GET' })).statut === 405 && (await post(null, { methode: 'OPTIONS' })).statut === 204);
 }
 
 console.log(`Essai local du service de licences : ${ok} réussis, ${ko} échoués.`);
