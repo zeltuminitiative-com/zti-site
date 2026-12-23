@@ -179,6 +179,31 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('santé : indique courriel non configuré ici', sante.courriel === false);
 }
 
+// ---------------------------------------------------------------- licence rendue illimitée (23/12/2026)
+{
+  const N = 'ZTIP-ESSAI-ILLI', AP = 'ESSA-IILL-IMIT', j = ms => new Date(ms).toLocaleDateString('fr-CA');
+  const c12 = await fabriquer({ n: N, c: 'Atelier Essai', a: AP, d: j(now - 864e5), f: j(now + 364 * 864e5), m: 12, e: now });
+  const etat = async (k, quand = Date.now()) => L.etatLicence({ cle: c12, appareil: AP, controle: { ...k, le: quand }, cleLe: quand }, quand, SRV);
+  let k = await controle(c12, AP, 'activer'), e = await etat(k);
+  t('illimitée : au départ, 12 mois avec une date de fin', e.valide && !e.illimitee && !!e.fin, JSON.stringify(e));
+  const cinq = j(now + 1826 * 864e5);
+  await admin({ op: 'prolonger', numero: N, jusqua: cinq });
+  k = await controle(c12, AP); e = await etat(k);
+  t('5 ans : la clé de 12 mois va jusqu\'à 5 ans sans nouvelle clé', e.valide && !e.illimitee && e.fin === cinq, JSON.stringify(e));
+  t('5 ans : valable après 4 ans, expirée après 6 ans', (await etat(k, now + 1460 * 864e5)).valide && (await etat(k, now + 2190 * 864e5)).raison === 'expiree');
+  await admin({ op: 'prolonger', numero: N, jusqua: L.FIN_ILLIMITEE });
+  k = await controle(c12, AP); e = await etat(k);
+  t('illimitée : le poste passe en illimité sans nouvelle clé', e.valide && e.illimitee === true && e.fin === null, JSON.stringify(e));
+  e = await etat(k, now + 3 * 365 * 864e5);
+  t('illimitée : toujours valable 3 ans après', e.valide && e.illimitee === true, JSON.stringify(e));
+  await admin({ op: 'revoquer', numero: N, revoquee: true });
+  t('illimitée : reste révocable', !(await etat(await controle(c12, AP))).valide);
+  await admin({ op: 'revoquer', numero: N, revoquee: false }); await admin({ op: 'prolonger', numero: N, jusqua: null });
+  k = await controle(c12, AP); e = await etat(k);
+  t('illimité retiré : date de la clé revenue', e.valide && !e.illimitee && e.fin === j(now + 364 * 864e5), JSON.stringify(e));
+  t('illimité retiré : expirée après 12 mois', (await etat(k, now + 400 * 864e5)).raison === 'expiree');
+}
+
 // ---------------------------------------------------------------- demande de licence (22/12/2026)
 {
   const partis = [];
@@ -205,6 +230,8 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('demande : 4e dans l\'heure refusée (429)', r.statut === 429 && /Trop de demandes/.test(r.corps.erreur), JSON.stringify(r));
   r = await demande({ appareil: APPD, duree: '1m', texte: 'x' }, { maintenant: Date.now() + 3601e3 });
   t('demande : de nouveau possible après une heure', r.statut === 200);
+  await demande({ appareil: 'ESSA-ICIN-QANS', duree: '5a', texte: 'x' });
+  t('demande : 5 ans acceptés, en clair dans l\'objet', /\(5 ans\) - ESSA-ICIN-QANS$/.test(partis.at(-1).m.sujet), partis.at(-1).m.sujet);
   t('demande : appareil hors format refusé', (await demande({ appareil: 'BANC-TEST-0001', duree: '1m', texte: 'x' })).statut === 400);
   t('demande : durée inconnue refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: '2a', texte: 'x' })).statut === 400);
   t('demande : durée « toString » refusée', (await demande({ appareil: 'ESSA-IDUR-EEEE', duree: 'toString', texte: 'x' })).statut === 400);
