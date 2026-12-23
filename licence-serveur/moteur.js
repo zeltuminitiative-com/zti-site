@@ -250,7 +250,7 @@ export async function traiterCourriel(requete, env, action, options = {}) {
 // Demande de licence envoyée par l'extension (bouton « Commander une licence ») : POST /licence/demande-licence
 // { appareil, version, duree, texte } -> e-mail à la boîte de ZTi (COURRIEL_EQUIPE, sinon COURRIEL_EXPEDITEUR).
 // Rien n'est gardé, sauf un compteur sans adresse : au plus DEMANDES_PAR_HEURE demandes par appareil et par heure.
-export const DUREES_DEMANDE = { '1m': '1 mois', '3m': '3 mois', '6m': '6 mois', '1a': '1 an', 'illimitee': 'illimitée' };
+export const DUREES_DEMANDE = { '1m': '1 mois', '3m': '3 mois', '6m': '6 mois', '1a': '1 an', '5a': '5 ans', 'illimitee': 'illimitée' }; // illimitee : gardée pour les versions 1.4.82 et 1.4.83
 export const DEMANDES_PAR_HEURE = 3;
 export const TEXTE_DEMANDE_MAX = 2000;
 const echapper = t => t.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
