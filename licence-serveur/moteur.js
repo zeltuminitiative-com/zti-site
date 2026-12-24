@@ -13,6 +13,11 @@ export const CLE_PUBLIQUE = { kty: 'EC', crv: 'P-256', x: 'wUDy_SVe8RhmD6FcqsOqm
 export const ACTIONS = ['activer', 'verifier', 'liberer'];
 const FORMAT_APPAREIL = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 const UN_JOUR = 24 * 3600e3;
+// Mémoire gratuite de Cloudflare : 1 000 enregistrements et 1 000 listes par jour pour tout le compte. Le passage d'un poste
+// n'est donc noté qu'une fois par jour, même s'il se contrôle toutes les heures ; un changement est noté tout de suite.
+const PASSAGE_MS = 23 * 3600e3;
+// Quota atteint : le poste reçoit quand même sa réponse ; ce qui n'a pas pu être noté le sera au contrôle suivant.
+const siPossible = async f => { try { return await f(); } catch (e) { console.warn('mémoire non écrite', String(e?.message || e)); return null; } };
 
 const enB64u = octets => btoa(String.fromCharCode(...new Uint8Array(octets))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const deB64u = s => Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(s).length + 3) % 4)), c => c.charCodeAt(0));
@@ -58,7 +63,7 @@ export function decider({ action, licence, appareil, fiche, revoquees, maintenan
   if (action === 'liberer') return { statut: 'liberee', message: '', ecrire: { ...(fiche || {}), appareil, liberee: true, libereeLe: maintenant } };
   // Type et dates lus dans la clé signée envoyée par le programme : la Gestion affiche le temps restant sans le registre.
   const dates = { client: licence.c, debut: licence.d, fin: licence.f, ...(licence.j ? { jours: licence.j } : { mois: licence.m }) };
-  const aEcrire = !fiche || !fiche.vuLe || fiche.fin !== licence.f || maintenant - fiche.vuLe >= UN_JOUR / 2 || fiche.version !== version;
+  const aEcrire = !fiche || !fiche.vuLe || fiche.fin !== licence.f || maintenant - fiche.vuLe >= PASSAGE_MS || fiche.version !== version;
   return {
     statut: 'active', jusqua: fiche?.jusqua || null, message: fiche?.message || '',
     ecrire: aEcrire ? { ...(fiche || {}), ...dates, appareil, activeLe: fiche?.activeLe || maintenant, vuLe: maintenant, version } : null
@@ -91,17 +96,21 @@ export async function traiterAdmin(requete, env, options = {}) {
   if (!(Math.abs(maintenant - Number(c.le)) <= FRAICHEUR_ADMIN)) return jsonCors({ erreur: 'demande périmée (vérifiez l\'heure du PC)' }, 403);
 
   if (c.op === 'liste') {
-    const fiches = [];
+    const fiches = [], essais = [];
     let curseur;
     do {
-      const page = await env.LICENCES.list({ prefix: 'licence:', cursor: curseur });
+      const page = await env.LICENCES.list({ cursor: curseur }); // une seule liste pour les licences et les essais
       // La liste de Cloudflare suit les effacements avec environ une minute de retard : une fiche vide est ignorée.
-      for (const k of page.keys) { const f = await env.LICENCES.get(k.name, 'json'); if (f) fiches.push({ numero: k.name.slice(8), ...f }); }
+      for (const k of page.keys) {
+        if (k.name.startsWith('essai:') && k.metadata) essais.push({ appareil: k.name.slice(6), ...k.metadata });
+        if (!k.name.startsWith('licence:')) continue;
+        const f = await env.LICENCES.get(k.name, 'json'); if (f) fiches.push({ numero: k.name.slice(8), ...f });
+      }
       curseur = page.list_complete ? null : page.cursor;
     } while (curseur);
     let revoquees = [];
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
-    return jsonCors({ fiches, essais: (await listerEssais(env)).filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)), revoqueesFichier: revoquees, le: maintenant });
+    return jsonCors({ fiches, essais: essais.filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)), revoqueesFichier: revoquees, le: maintenant });
   }
   // Postes en version d'essai : livrer la licence au poste (sans clé à recopier), ou oublier le poste.
   if (c.op === 'livrer' || c.op === 'oublier') {
@@ -342,15 +351,6 @@ async function garderEssai(env, appareil, f) {
   await env.LICENCES.put('essai:' + appareil, JSON.stringify(f), { expirationTtl: GARDE_ESSAI_S, metadata: f });
 }
 const oublierEssai = (env, appareil) => Promise.all(['essai:', 'livraison:'].map(p => env.LICENCES.delete(p + appareil)));
-async function listerEssais(env) {
-  const l = []; let curseur;
-  do {
-    const page = await env.LICENCES.list({ prefix: 'essai:', cursor: curseur });
-    for (const k of page.keys) if (k.metadata) l.push({ appareil: k.name.slice(6), ...k.metadata });
-    curseur = page.list_complete ? null : page.cursor;
-  } while (curseur);
-  return l;
-}
 // Compteur par adresse Internet dans le cache de Cloudflare : l'adresse n'est pas gardée dans la mémoire.
 async function limiteurCache(requete) {
   try {
@@ -383,8 +383,8 @@ export async function traiterEssai(requete, env, options = {}) {
   // Peu d'écritures : une par demi-journée ; un changement compte tout de suite si le client était inconnu, sinon après 1 h.
   // Licence livrée : rien n'est réécrit, car le poste l'active aussitôt et l'effacement qui suit pourrait se perdre.
   const cle = fiche ? await env.LICENCES.get('livraison:' + appareil) : null;
-  if (!cle && (!fiche || maintenant - fiche.vuLe >= UN_JOUR / 2 || (change && ((infos.client && !fiche.client) || maintenant - fiche.vuLe >= 3600e3))))
-    await garderEssai(env, appareil, { ...(fiche || {}), ...infos, depuis, vuLe: maintenant });
+  if (!cle && (!fiche || maintenant - fiche.vuLe >= PASSAGE_MS || (change && ((infos.client && !fiche.client) || maintenant - fiche.vuLe >= 3600e3))))
+    await siPossible(() => garderEssai(env, appareil, { ...(fiche || {}), ...infos, depuis, vuLe: maintenant }));
   const reponse = texteB64u(JSON.stringify({ appareil, statut: 'essai', depuis, le: maintenant, ...(cle ? { cle } : {}) }));
   let clePrivee;
   try { clePrivee = await clePriveeDepuis(env.CLE_PRIVEE_LICENCE); } catch (_) { return jsonC(requete, { erreur: 'Service mal configuré.' }, 503); }
@@ -425,8 +425,11 @@ export async function traiter(requete, env, action, options = {}) {
     let revoquees = [];
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
     decision = decider({ action, licence: j.contenu, appareil, fiche, revoquees, maintenant, version });
-    if (decision.ecrire) await env.LICENCES.put(cleMemoire, JSON.stringify(decision.ecrire));
-    if (action === 'activer' && decision.statut === 'active') await oublierEssai(env, appareil); // le poste n'est plus en essai
+    if (decision.ecrire) {
+      const noter = () => env.LICENCES.put(cleMemoire, JSON.stringify(decision.ecrire));
+      if (action === 'liberer') await noter(); else await siPossible(noter); // une libération doit être notée pour être annoncée
+    }
+    if (action === 'activer' && decision.statut === 'active') await siPossible(() => oublierEssai(env, appareil)); // le poste n'est plus en essai
   }
 
   const reponse = texteB64u(JSON.stringify({
