@@ -286,5 +286,21 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('essai : GET refusé, OPTIONS accepté', (await post(null, { methode: 'GET' })).statut === 405 && (await post(null, { methode: 'OPTIONS' })).statut === 204);
 }
 
+// ---------------- économie de la mémoire Cloudflare et quota atteint
+{ const app = 'ESSA-IQUO-TAKV', num = 'ZTIP-ESSAI-QUOTA', cle = await licence(num, app); let listes = 0, ecrits = 0, plein = false;
+  const M = { ...LICENCES, list: async o => { listes++; return LICENCES.list(o); }, put: async (...x) => { if (plein) throw new Error('KV put() limit exceeded for the day.'); ecrits++; return LICENCES.put(...x); }, delete: async x => { if (plein) throw new Error('KV delete() limit exceeded for the day.'); return LICENCES.delete(x); } };
+  const envQ = { ...env, LICENCES: M }, H = 3600e3, T = Date.now();
+  const appel = async (action, h = 0) => { const r = await traiter(new Request('https://essai/licence/' + action, { method: 'POST', body: JSON.stringify({ cle, appareil: app, version: '1' }) }), envQ, action, { maintenant: T + h * H }); const j = await r.json(); return { s: r.status, statut: j.reponse && JSON.parse(Buffer.from(j.reponse, 'base64url')).statut }; };
+  plein = true; let r = await appel('activer'); t('quota atteint : activation acceptée', r.s === 200 && r.statut === 'active', JSON.stringify(r));
+  plein = false; await appel('verifier'); ecrits = 0;
+  for (let h = 1; h <= 48; h++) await appel('verifier', h); t('48 contrôles en 2 jours : 2 enregistrements', ecrits === 2, ecrits);
+  plein = true; r = await appel('verifier', 90); t('quota atteint : contrôle normal', r.statut === 'active');
+  let lib = null; try { lib = await appel('liberer', 91); } catch (_) {} t('quota atteint : libération non annoncée à tort', lib?.statut !== 'liberee'); plein = false;
+  kv.set('licence:' + num, JSON.stringify({ ...JSON.parse(kv.get('licence:' + num)), revoquee: true })); plein = true; t('quota atteint : révocation vue', (await appel('verifier', 92)).statut === 'revoquee'); plein = false;
+  await traiter(new Request('https://essai/licence/essai', { method: 'POST', body: JSON.stringify({ appareil: 'ESSA-IQUO-TAKW', client: 'Atelier Essai' }) }), envQ, 'essai', { limiteur: async () => true });
+  listes = 0; const d = b64u(new TextEncoder().encode(JSON.stringify({ t: 'admin', le: Date.now(), op: 'liste' }))), jeton = `ZTIA1.${d}.${b64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, prive, new TextEncoder().encode(d)))}`;
+  const l = await (await traiter(new Request('https://essai/licence/admin', { method: 'POST', body: JSON.stringify({ jeton }) }), envQ, 'admin', {})).json();
+  t('une seule liste, licences et essais présents', listes === 1 && l.fiches.some(f => f.numero === num) && l.essais.some(e => e.appareil === 'ESSA-IQUO-TAKW'), JSON.stringify([listes, l.essais?.length])); }
+
 console.log(`Essai local du service de licences : ${ok} réussis, ${ko} échoués.`);
 process.exit(ko ? 1 : 0);
