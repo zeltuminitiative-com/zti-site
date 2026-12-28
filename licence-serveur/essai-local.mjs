@@ -3,12 +3,15 @@
 // La clé privée est lue en mémoire dans le dossier PRIVÉ (hors dépôt), jamais affichée ni écrite.
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { traiter, revocationsDuFichier, CLE_PUBLIQUE, DUREE_CODE } from './moteur.js';
+import { traiter, revocationsDuFichier, CLE_PUBLIQUE, CLE_REPONSES, DUREE_CODE } from './moteur.js';
 
 const ext = process.argv[2];
 const L = await import(pathToFileURL(ext + '/commun/licence.js').href);
-const brut = fs.readFileSync(ext + '/../Licences (PRIVÉ)/cle-privee-NE-JAMAIS-DIFFUSER.json', 'utf8');
-const jwk = JSON.parse(brut);
+// Avant la bascule, une seule clé fait tout ; après, la clé neuve fabrique les licences et l'ancienne signe les réponses.
+const PRIVE = process.argv[3] || ext + '/../Licences (PRIVÉ)';
+const lirePrive = (apres, avant) => fs.readFileSync(PRIVE + '/' + (fs.existsSync(PRIVE + '/' + apres) ? apres : avant), 'utf8');
+const brut = lirePrive('cle-du-serveur-NE-JAMAIS-DIFFUSER.json', 'cle-privee-NE-JAMAIS-DIFFUSER.json'); // secret du serveur
+const jwk = JSON.parse(lirePrive('cle-privee-LICENCES-NE-JAMAIS-DIFFUSER.json', 'cle-privee-NE-JAMAIS-DIFFUSER.json')); // fabrique les licences
 const prive = await crypto.subtle.importKey('jwk', { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
 const autre = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
 const b64u = o => Buffer.from(o).toString('base64url');
@@ -23,6 +26,22 @@ const kv = new Map(), metas = new Map();
 const LICENCES = { get: async (k, type) => kv.has(k) ? (type === 'json' ? JSON.parse(kv.get(k)) : kv.get(k)) : null, put: async (k, v, o) => { kv.set(k, v); metas.set(k, o?.metadata); },
   delete: async k => { kv.delete(k); }, list: async ({ prefix = '' } = {}) => ({ keys: [...kv.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name, ...(metas.get(name) ? { metadata: metas.get(name) } : {}) })), list_complete: true }) };
 const env = { CLE_PRIVEE_LICENCE: brut, LICENCES };
+const PUB_REPONSES = CLE_REPONSES;
+const separees = CLE_PUBLIQUE.x !== CLE_REPONSES.x;
+if (separees) { // après la bascule : une clé du serveur volée ne fabrique pas de licence
+  const vole = await crypto.subtle.importKey('jwk', JSON.parse(brut), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const fausse = await fabriquer({ n: 'ZTIP-X', c: 'x', a: 'ESSA-IAPP-AREI', d: '2026-01-01', f: '2027-12-31', m: 12, e: 1 }, vole);
+  t('clé du serveur : licence refusée par le programme', !(await L.signatureValide(fausse)));
+  t('clé du serveur : réponse acceptée', await L.signeServeur('abc', b64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, vole, new TextEncoder().encode('abc')))));
+  const r = await traiter(new Request('https://essai.local/licence/verifier', { method: 'POST', body: JSON.stringify({ cle: fausse, appareil: 'ESSA-IAPP-AREI' }) }), env, 'verifier');
+  t('clé du serveur : licence refusée par le serveur', JSON.parse(Buffer.from((await r.json()).reponse, 'base64url')).statut === 'inconnue');
+}
+{
+  const sante = async e => (await traiter(new Request('https://essai.local/licence/sante'), e, 'sante')).json();
+  const s = await sante(env), faux = JSON.stringify(await crypto.subtle.exportKey('jwk', autre.privateKey));
+  t('santé : bonne clé, version du moteur, clés séparées ou non', s.cleAttendue === true && !!s.moteur && s.clesSeparees === separees);
+  t('santé : une autre clé dans Cloudflare est signalée', (await sante({ ...env, CLE_PRIVEE_LICENCE: faux })).cleAttendue === false);
+}
 const now = Date.now();
 const APP = 'ESSA-IAPP-AREI', APP2 = 'ESSA-IAUT-REPC';
 const licence = (n, a = APP) => fabriquer({ n, c: 'Atelier Essai', a, d: '2026-01-01', f: '2027-12-31', m: 12, e: now });
@@ -124,7 +143,7 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
     const r = await traiter(new Request(SRV + '/' + action, { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIG }, body: JSON.stringify(corps) }), o.env || env, action, { lireEtat, envoyerCourriel: o.sansEnvoi ? undefined : envoyerCourriel, maintenant: o.maintenant });
     return { statut: r.status, corps: await r.json(), cors: r.headers.get('access-control-allow-origin') };
   };
-  const pub = await crypto.subtle.importKey('jwk', CLE_PUBLIQUE, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const pub = await crypto.subtle.importKey('jwk', PUB_REPONSES, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
   const lire = async c => {
     if (!c.reponse || !c.signature) return null;
     const okSig = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(c.signature, 'base64url'), new TextEncoder().encode(c.reponse));
@@ -170,7 +189,7 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   r = await appel('courriel-code', { courriel: MAIL, appareil: 'ESSA-ISAN-SBRE' }, { sansEnvoi: true });
   t('code : sans Brevo configuré -> erreur claire 503', r.statut === 503 && /pas encore configuré/.test(r.corps.erreur));
   const enEchec = await traiter(new Request(SRV + '/courriel-code', { method: 'POST', body: JSON.stringify({ courriel: MAIL, appareil: 'ESSA-IECH-ECEE' }) }), env, 'courriel-code', { envoyerCourriel: async () => false });
-  t('code : envoi refusé par le service de courriel -> erreur 502 et rien compté', enEchec.status === 502 && !kv.has('courriel-envois:ESSA-IECH-ECEE'));
+  t('code : envoi refusé par le service de courriel -> erreur 502, tentative comptée (audit, point 13)', enEchec.status === 502 && JSON.parse(kv.get('courriel-envois:ESSA-IECH-ECEE')).n === 1);
   const opt = await traiter(new Request(SRV + '/courriel-code', { method: 'OPTIONS', headers: { origin: ORIG } }), env, 'courriel-code', {});
   t('CORS : demande préalable acceptée pour l\'extension', opt.status === 204 && opt.headers.get('access-control-allow-origin') === ORIG);
   const optAutre = await traiter(new Request(SRV + '/courriel-code', { method: 'OPTIONS', headers: { origin: 'https://exemple.test' } }), env, 'courriel-code', {});
@@ -240,7 +259,7 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   t('demande : texte de 2000 caractères accepté', (await demande({ appareil: 'ESSA-ILON-GUEE', duree: '6m', texte: 'a'.repeat(2000) })).statut === 200);
   t('demande : corps illisible refusé', (await demande('{pas du json')).statut === 400);
   r = await demande({ appareil: 'ESSA-IECH-ECDE', duree: '1m', texte: 'x' }, { echec: true });
-  t('demande : refus du service de courriel -> 502 et rien compté', r.statut === 502 && !kv.has('demandes:ESSA-IECH-ECDE'));
+  t('demande : refus du service de courriel -> 502, tentative comptée (audit, point 13)', r.statut === 502 && JSON.parse(kv.get('demandes:ESSA-IECH-ECDE')).n === 1);
   r = await demande({ appareil: 'ESSA-ISAN-SBRD', duree: '1m', texte: 'x' }, { sansEnvoi: true, env });
   t('demande : sans Brevo configuré -> 503', r.statut === 503 && /pas encore configuré/.test(r.corps.erreur));
   r = await demande(null, { methode: 'OPTIONS' });
@@ -255,8 +274,41 @@ t('admin : opération inconnue refusée', (await admin({ op: 'tout-effacer', num
   const post = async (corps, o = {}) => { const r = await traiter(new Request(SRV + '/essai', { method: o.methode || 'POST', body: o.methode ? undefined : typeof corps === 'string' ? corps : JSON.stringify(corps) }), env, 'essai', { maintenant: o.le, limiteur: async () => permis }); const j = r.status === 204 ? {} : await r.json(); return { statut: r.status, j, c: j.reponse ? JSON.parse(Buffer.from(j.reponse, 'base64url').toString()) : null }; };
   const adm = async c => { const r = await traiter(new Request(SRV + '/admin', { method: 'POST', body: JSON.stringify({ jeton: await fabriquer({ t: 'admin', le: Date.now(), ...c }, c.faux ? autre.privateKey : prive, 'ZTIA1') }) }), env, 'admin', { lireEtat }); return { statut: r.status, j: await r.json() }; };
   const vu = async () => (await adm({ op: 'liste' })).j.essais.find(e => e.appareil === A);
+  { // 28/12/2026 : preuve du poste
+    const B = 'ESSA-IPRE-UVEE', S1 = 'secret-du-premier-poste-1', S2 = 'secret-d-un-autre-poste-2', D = async () => (await adm({ op: 'liste' })).j.essais.find(e => e.appareil === B);
+    await post({ appareil: B, version: '1', depuis: T0 - J, client: 'Atelier Essai' }); await post({ appareil: B, version: '1', depuis: T0 - J, preuve: S1 });
+    t('preuve : adoptée par un poste déjà déclaré, jamais montrée', (await D()).prouve && !JSON.stringify(await D()).includes(S1) && !(await D()).preuve && !kv.get('essai:' + B).includes(S1));
+    const cleP = await licence('ZTIP-ESSAI-0200', B); await adm({ op: 'livrer', appareil: B, cle: cleP });
+    const x = await post({ appareil: B, version: '9', depuis: T0 - 90 * J, client: 'Intrus', preuve: S2 }, { le: T0 + 2 * J });
+    t('preuve : un autre poste ne reçoit pas la licence et ne change rien', x.c.statut === 'essai' && !x.c.cle && x.c.depuis === T0 - J && (await D()).client === 'Atelier Essai' && (await D()).autrePosteLe === T0 + 2 * J, JSON.stringify([x.c, await D()]));
+    t('preuve : sans secret, pareil', !(await post({ appareil: B })).c.cle); t('preuve : le vrai poste reçoit sa licence', (await post({ appareil: B, preuve: S1 })).c.cle === cleP);
+    await adm({ op: 'oublier', appareil: B }); t('preuve : poste oublié, il peut se déclarer de nouveau', (await post({ appareil: B, preuve: S2 })).c.statut === 'essai' && (await D()).prouve); await adm({ op: 'oublier', appareil: B });
+  }
+  { // 28/12/2026 : un passage parti d'une vieille lecture n'efface plus une décision
+    const N = 'ZTIP-ESSAI-0201', c = await licence(N); await controle(c, APP, 'activer');
+    const vieux = kv.get('licence:' + N); await adm({ op: 'prolonger', numero: N, jusqua: '2030-01-31' }); kv.set('licence:' + N, vieux);
+    t('décision : la prolongation survit', (await controle(c, APP)).jusqua === '2030-01-31');
+    await adm({ op: 'revoquer', numero: N, revoquee: true }); kv.set('licence:' + N, vieux);
+    t('décision : la révocation survit', (await controle(c, APP)).statut === 'revoquee' && (await adm({ op: 'liste' })).j.fiches.find(f => f.numero === N)?.revoquee === true);
+    await adm({ op: 'revoquer', numero: N, revoquee: false }); await controle(c, APP, 'liberer'); kv.set('licence:' + N, vieux);
+    t('décision : la libération survit', (await controle(c, APP)).statut === 'liberee');
+    await adm({ op: 'delier', numero: N }); t('délier efface tout', ![...kv.keys()].some(x => x.endsWith(N)));
+    kv.set('licence:' + N, JSON.stringify({ appareil: APP, revoquee: true, message: 'ancien' })); t('ancienne fiche : sa révocation compte toujours', (await controle(c, APP)).statut === 'revoquee');
+    await adm({ op: 'revoquer', numero: N, revoquee: false }); const y = await controle(c, APP); t('ancienne fiche : révocation annulée, message gardé', y.statut === 'active' && y.message === 'ancien', JSON.stringify(y));
+    await adm({ op: 'revoquer', numero: 'ZTIP-ESSAI-0202', revoquee: true }); t('révoquée avant toute activation : visible dans la liste', (await adm({ op: 'liste' })).j.fiches.some(f => f.numero === 'ZTIP-ESSAI-0202' && f.revoquee));
+    for (const n of [N, 'ZTIP-ESSAI-0202']) await adm({ op: 'delier', numero: n });
+  }
+  { // 28/12/2026 : e-mails, plus de contournement en changeant de code d'appareil
+    const garde = new Map(kv); let partis = 0; const L32 = 'ABCDEFGHJKLMNPQR', code = i => `ESSA-I${L32[i >> 8 & 15]}${L32[i >> 4 & 15]}${L32[i & 15]}-MAIL`;
+    const dem = async (i, courriel, o = {}) => (await traiter(new Request(SRV + '/courriel-code', { method: 'POST', body: JSON.stringify({ courriel, appareil: code(i) }) }), env, 'courriel-code', { envoyerCourriel: async () => { partis++; return o.part !== false; }, limiteur: o.limiteur })).status;
+    for (let i = 0; i < 50; i++) await dem(i, 'cible@essai.test'); t('50 codes d\'appareil, une adresse : 3 e-mails', partis === 3, partis);
+    partis = 0; t('même connexion : refusé', (await dem(60, 'b@essai.test', { limiteur: async (r, n, m) => !(n === 'courriel' && m === 10) })) === 429 && !partis);
+    for (let i = 0; i < 3; i++) await dem(61, 'c@essai.test', { part: false }); partis = 0; t('envois ratés comptés aussi', (await dem(61, 'c@essai.test')) === 429 && !partis);
+    partis = 0; for (let i = 100; i < 260; i++) await dem(i, `n${i}@essai.test`); t('limite de la journée', partis > 80 && partis <= 100, partis);
+    t('aucune adresse gardée', ![...kv.entries()].flat().some(x => /cible@|n100@/.test(String(x)))); kv.clear(); for (const [a, b] of garde) kv.set(a, b);
+  }
   let r = await post({ appareil: A, version: '1.4.90', depuis: T0 - 2 * J });
-  const pub = await crypto.subtle.importKey('jwk', CLE_PUBLIQUE, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const pub = await crypto.subtle.importKey('jwk', PUB_REPONSES, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
   t('essai : déclaré, réponse signée', r.c?.statut === 'essai' && r.c.appareil === A && await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, pub, Buffer.from(r.j.signature, 'base64url'), Buffer.from(r.j.reponse)), JSON.stringify(r));
   t('essai : visible dans la liste, avec son début', (await vu())?.depuis === T0 - 2 * J && !(await vu()).client, JSON.stringify(await vu()));
   await post({ appareil: A, version: '1.4.90', depuis: T0, client: 'Atelier Essai\n', whatsapp: '+237 6 90 00 00 01', courriel: 'A@essai.test' });

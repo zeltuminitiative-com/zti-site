@@ -1,5 +1,7 @@
 // Essai EN LIGNE du service de licences : le vrai code de l'extension (controlerEnLigne) appelle le vrai service.
 // node essai-en-ligne.mjs "<dossier de l'extension>" [adresse du service]
+// ATTENTION : l'aperçu et la production partagent la même mémoire ; les fiches d'essai sont effacées à la fin.
+// Après la bascule, refaire d'abord etat-licences.txt avec la clé neuve (sinon l'essai « licence révoquée » échoue).
 // Licences d'essai seulement (numéros ZTIP-ESSAI-…, client « Atelier Essai », appareils fictifs).
 // La clé privée est lue en mémoire (dossier PRIVÉ, hors dépôt) pour fabriquer ces licences ; jamais affichée.
 import fs from 'node:fs';
@@ -8,7 +10,10 @@ import { pathToFileURL } from 'node:url';
 const ext = process.argv[2];
 const SRV = process.argv[3] || 'https://corrections-test.zti-sarl.pages.dev/licence';
 const L = await import(pathToFileURL(ext + '/commun/licence.js').href);
-const j = JSON.parse(fs.readFileSync(ext + '/../Licences (PRIVÉ)/cle-privee-NE-JAMAIS-DIFFUSER.json', 'utf8'));
+// Avant la bascule, une seule clé fait tout ; après, la clé neuve fabrique les licences et l'ancienne signe les réponses.
+const PRIVE = process.argv[4] || ext + '/../Licences (PRIVÉ)';
+const lirePrive = (apres, avant) => fs.readFileSync(PRIVE + '/' + (fs.existsSync(PRIVE + '/' + apres) ? apres : avant), 'utf8');
+const j = JSON.parse(lirePrive('cle-privee-LICENCES-NE-JAMAIS-DIFFUSER.json', 'cle-privee-NE-JAMAIS-DIFFUSER.json'));
 const prive = await crypto.subtle.importKey('jwk', { kty: j.kty, crv: j.crv, x: j.x, y: j.y, d: j.d }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
 const autre = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
 const b64u = o => Buffer.from(o).toString('base64url');
@@ -27,6 +32,7 @@ const controle = (cle, appareil, action = 'verifier') => L.controlerEnLigne({ cl
 
 const s = await (await fetch(SRV + '/sante')).json();
 t('santé : secret et mémoire branchés', s.secret === true && s.memoire === true, JSON.stringify(s));
+t('santé : nouveau moteur, clé attendue en place', !!s.moteur && s.cleAttendue === true, JSON.stringify(s));
 let k = await controle(await lic(L1), APP, 'activer');
 t('licence active (réponse signée vérifiée par l\'extension)', k.statut === 'active' && !k.erreur, JSON.stringify(k));
 k = await controle(await lic(L1), APP);
