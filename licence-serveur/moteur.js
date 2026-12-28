@@ -9,12 +9,12 @@
 // Les révocations viennent du fichier signé /etat-licences.txt (fabriqué par le générateur de ZTi) ; une révocation
 // peut aussi être notée à la main dans la mémoire (revoquee: true).
 
-export const CLE_PUBLIQUE = { kty: 'EC', crv: 'P-256', x: 'wUDy_SVe8RhmD6FcqsOqmk5ToII51bQ3ZS2e7oSlOCY', y: 'L2QV7N_mazh1f_Ja_oMwnEKYeatHIXC_TcuaHS71HX4' };
+export const CLE_PUBLIQUE = {"kty":"EC","crv":"P-256","x":"hA_joO1EJUWXC9kvqyIHYjQGRlV23vyi0oyWdHGLMSY","y":"hZ_z7izSUgA6cnZl5iXh84dT6Boghbr34Jo7We7feVE"};
 // CLE_REPONSES : clé publique du secret CLE_PRIVEE_LICENCE, qui signe les réponses. La même que CLE_PUBLIQUE jusqu'à la bascule
 // des clés ; ensuite CLE_PUBLIQUE est la clé neuve, gardée sur le PC de ZTi. LICENCES_AVANT : empreintes des licences d'avant
 // la bascule, seules acceptées avec l'ancienne clé. Ces trois lignes sont remplies par « inverser.py ».
-export const CLE_REPONSES = CLE_PUBLIQUE;
-export const LICENCES_AVANT = [];
+export const CLE_REPONSES = {"kty":"EC","crv":"P-256","x":"wUDy_SVe8RhmD6FcqsOqmk5ToII51bQ3ZS2e7oSlOCY","y":"L2QV7N_mazh1f_Ja_oMwnEKYeatHIXC_TcuaHS71HX4"};
+export const LICENCES_AVANT = ["c4049b0bdcb20c556322c82286dc40a4f9bb44f3b2d7c11229d140adce0254c9"];
 export const VERSION_MOTEUR = '2026-12-28';
 export const ACTIONS = ['activer', 'verifier', 'liberer'];
 const FORMAT_APPAREIL = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
