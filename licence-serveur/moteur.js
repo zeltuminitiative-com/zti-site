@@ -15,7 +15,7 @@ export const CLE_PUBLIQUE = {"kty":"EC","crv":"P-256","x":"hA_joO1EJUWXC9kvqyIHY
 // la bascule, seules acceptées avec l'ancienne clé. Ces trois lignes sont remplies par « inverser.py ».
 export const CLE_REPONSES = {"kty":"EC","crv":"P-256","x":"wUDy_SVe8RhmD6FcqsOqmk5ToII51bQ3ZS2e7oSlOCY","y":"L2QV7N_mazh1f_Ja_oMwnEKYeatHIXC_TcuaHS71HX4"};
 export const LICENCES_AVANT = ["c4049b0bdcb20c556322c82286dc40a4f9bb44f3b2d7c11229d140adce0254c9"];
-export const VERSION_MOTEUR = '2026-12-30b';
+export const VERSION_MOTEUR = '2026-12-30c';
 export const ACTIONS = ['activer', 'verifier', 'liberer'];
 const FORMAT_APPAREIL = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 const UN_JOUR = 24 * 3600e3;
@@ -125,16 +125,21 @@ export function decider({ action, licence, appareil, fiche, revoquees, maintenan
 // Une licence = un PC, et 1, 2 ou 3 navigateurs (autant de numéros). Le navigateur est noté UNE fois, à sa première utilisation :
 // ensuite le serveur lit seulement, sans rien écrire. Un numéro sert dans un seul navigateur à la fois.
 // Licence complète : comme WhatsApp Web, « rester là-bas » ou « utiliser ici » (prendre = navigateur à quitter), sans compteur.
-// Mémoire « places:<n> » : { ids: [{ id, marque, depuis }], numeros: [{ numero, id, depuis }], chgNum: [ms], retires: [id], gestes: [ms] }.
+// Mémoire « places:<n> » : { ids: [{ id, marque, depuis }], numeros: [{ numero, id, depuis }], retires: [id], gestes: [ms] }.
 // retires : navigateurs retirés par ZTi ; ils ne reprennent pas seuls la place laissée à un autre.
 // gestes : garde-fou des écritures gratuites (30 par jour et par licence), jamais une sanction montrée au client.
 // La limite ne compte que si « strict » : licence dont la clé porte « nav », ou limite mise par ZTi (decision.limite 'oui' / 'non').
 const FORMAT_INST = /^[A-Za-z0-9_-]{20,100}$/, MARQUES = ['Chrome', 'Edge', 'Opera', 'Brave'];
-const MOIS_MS = 30 * UN_JOUR, CHANGEMENTS_NUM = 1, GESTES_JOUR = 30;
+const GESTES_JOUR = 30;
+// Remplacer un numéro (décision de M. Meukam) : le client prévient ZTi, qui lui donne un code de 8 caractères, valable 48 h, une seule fois,
+// pour ce nouveau numéro seulement. « codenum:<n> » : { h: empreinte du code, w: nouveau numéro, ancien, fin, essais }. Lu seulement quand un code arrive.
+const CODE_NUM_S = 48 * 3600, ESSAIS_CODE = 5, LETTRES = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const codePropre = v => String(v ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+const empreinteCode = async (n, code) => enB64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`zti-codenum|${n}|${code}`)));
 const lireNumeroWa = v => { const n = String(v ?? '').replace(/\D/g, ''); return n.length >= 8 && n.length <= 15 ? n : ''; };
 const de1a3 = v => { const n = Number(v); return Number.isInteger(n) && n >= 1 && n <= 3 ? n : 0; };
 export const droitsDe = (licence, fiche) => ({ max: de1a3(fiche?.navMax) || de1a3(licence?.nav) || 1, strict: fiche?.limite ? fiche.limite === 'oui' : !!de1a3(licence?.nav) });
-const placesPropres = p => ({ ids: p?.ids || [], retires: p?.retires || [], numeros: p?.numeros || [], chgNum: p?.chgNum || [], gestes: p?.gestes || [] });
+const placesPropres = p => ({ ids: p?.ids || [], retires: p?.retires || [], numeros: p?.numeros || [], gestes: p?.gestes || [] });
 // Gardé jusqu'à 120 jours après la fin de la licence. L'étiquette (metadata) évite une lecture par licence dans la liste de la Gestion.
 async function garderPlaces(env, numero, p, fins) {
   const fin = Math.max(0, ...fins.map(f => Date.parse(f + 'T23:59:59Z') || 0)), { retires, gestes, ...metadata } = p;
@@ -145,7 +150,7 @@ const oterNavigateur = (p, id) => { p.ids = p.ids.filter(x => x.id !== id); p.re
 // Décide la place du navigateur et du numéro. Ne lit et n'écrit rien : renvoie { p, change, reponse }.
 export function deciderPlaces({ avant, id, marque, numeroWa, gestes = {}, max, maintenant }) {
   const p = structuredClone(placesPropres(avant)); let change = false;
-  p.chgNum = p.chgNum.filter(t => maintenant - t < MOIS_MS); p.gestes = p.gestes.filter(t => maintenant - t < UN_JOUR); // l'oubli seul ne vaut pas une écriture
+  p.gestes = p.gestes.filter(t => maintenant - t < UN_JOUR); // l'oubli seul ne vaut pas une écriture
   const libre = p.gestes.length < GESTES_JOUR, compter = () => { p.gestes.push(maintenant); change = true; };
   const moi = () => p.ids.findIndex(x => x.id === id), aPlace = () => moi() >= 0 && moi() < max, neuf = { id, marque, depuis: maintenant };
   if (moi() < 0 && p.ids.length < max && !p.retires.includes(id)) { p.ids.push(neuf); change = true; }
@@ -164,34 +169,44 @@ export function deciderPlaces({ avant, id, marque, numeroWa, gestes = {}, max, m
   let etatNumero;
   if (place === 'ok' && !numeroWa) etatNumero = 'illisible';
   else if (place === 'ok') {
+    if (gestes.codeBon && !p.numeros.some(x => x.numero === numeroWa)) { // code de ZTi vérifié : le nouveau numéro prend la place de l'ancien
+      const k = p.numeros.findIndex(x => x.numero === gestes.codeBon.ancien), ou = k >= 0 ? k : p.numeros.length === 1 && max === 1 ? 0 : p.numeros.length, neufNum = { numero: numeroWa, id, depuis: maintenant };
+      if (ou < max) { p.numeros[ou] = neufNum; change = true; }
+    }
     const i = p.numeros.findIndex(x => x.numero === numeroWa), x = p.numeros[i];
     if (x && i < max) {
       if (x.id && x.id !== id && p.ids.some(y => y.id === x.id) && !(gestes.numeroIci && libre)) etatNumero = 'ailleurs';
       else { etatNumero = 'ok'; if (x.id !== id) { x.id = id; compter(); } }
     } else if (p.numeros.length < max && (!p.numeros.length || gestes.ajouterNumero)) { p.numeros.push({ numero: numeroWa, id, depuis: maintenant }); etatNumero = 'ok'; change = true; }
     else if (p.numeros.length < max) etatNumero = 'a-ajouter';
-    else {
-      const ancien = p.numeros.findIndex(y => y.numero === gestes.remplacerNumero);
-      if (gestes.remplacerNumero && ancien >= 0 && ancien < max && p.chgNum.length < CHANGEMENTS_NUM) {
-        p.numeros[ancien] = { numero: numeroWa, id, depuis: maintenant }; p.numeros = p.numeros.filter((y, k) => k === ancien || y.numero !== numeroWa);
-        p.chgNum.push(maintenant); etatNumero = 'ok'; change = true;
-      } else etatNumero = 'refuse';
-    }
+    else etatNumero = 'refuse';
   }
-  const nom = i => p.ids.find(x => x.id === i)?.marque || '', resteNum = Math.max(0, CHANGEMENTS_NUM - p.chgNum.length);
+  const nom = i => p.ids.find(x => x.id === i)?.marque || '';
   return { p, change, reponse: { place, max, navigateurs: p.ids.map(x => ({ id: x.id, marque: x.marque, depuis: x.depuis, ici: x.id === id })),
     ...(etatNumero ? { etatNumero } : {}), ...(place === 'ok' ? { numeros: p.numeros.map(x => ({ numero: x.numero, marque: nom(x.id), ici: x.id === id })) } : {}), // sans place, les numéros ne sont pas montrés
-    resteNum, prochain: resteNum ? 0 : Math.min(...p.chgNum) + MOIS_MS } };
+  } };
+}
+// Code tapé par le client : 'ok', 'faux', 'expire' (passé, déjà utilisé ou trop d'erreurs) ou 'autre-numero'. Il n'est effacé qu'une fois le numéro noté.
+async function lireCodeNumero(env, n, tape, numeroWa, maintenant) {
+  const c = await env.LICENCES.get('codenum:' + n, 'json');
+  if (!c || c.fin <= maintenant || c.essais >= ESSAIS_CODE) return { etat: 'expire' };
+  if (!egal(c.h, await empreinteCode(n, codePropre(tape)))) {
+    await siPossible(() => env.LICENCES.put('codenum:' + n, JSON.stringify({ ...c, essais: c.essais + 1 }), { expiration: Math.max(Math.floor(c.fin / 1000), Math.floor(Date.now() / 1000) + 61), metadata: { w: c.w, fin: c.fin } }));
+    return { etat: 'faux' };
+  }
+  return c.w === numeroWa ? { etat: 'ok', ancien: c.ancien } : { etat: 'autre-numero' };
 }
 // Programme d'avant la 1.18.10 (sans « inst ») : aucune limite, réponse d'avant.
 async function traiterPlaces(env, corps, licence, fiche, maintenant) {
   const inst = String(corps?.inst || ''); if (!FORMAT_INST.test(inst)) return {};
   const { max, strict } = droitsDe(licence, fiche), id = enB64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('zti-inst|' + inst))).slice(0, 12);
   try {
-    const d = deciderPlaces({ avant: await env.LICENCES.get('places:' + licence.n, 'json'), id, marque: MARQUES.includes(corps.marque) ? corps.marque : 'autre', numeroWa: lireNumeroWa(corps.numeroWa), max, maintenant,
-      gestes: { ...(corps.prendre !== undefined ? { prendre: String(corps.prendre) } : {}), ajouterNumero: corps.ajouterNumero === true, numeroIci: corps.numeroIci === true, remplacerNumero: lireNumeroWa(corps.remplacerNumero) } });
-    if (d.change) await siPossible(() => garderPlaces(env, licence.n, d.p, [licence.f, fiche?.jusqua]));
-    return { inst, strict, arret7: false, ...d.reponse }; // arret7 : arrêt après 7 jours sans vérification, pas encore allumé
+    const numeroWa = lireNumeroWa(corps.numeroWa), code = codePropre(corps.codeNumero) && numeroWa ? await lireCodeNumero(env, licence.n, corps.codeNumero, numeroWa, maintenant) : null;
+    const d = deciderPlaces({ avant: await env.LICENCES.get('places:' + licence.n, 'json'), id, marque: MARQUES.includes(corps.marque) ? corps.marque : 'autre', numeroWa, max, maintenant,
+      gestes: { ...(corps.prendre !== undefined ? { prendre: String(corps.prendre) } : {}), ajouterNumero: corps.ajouterNumero === true, numeroIci: corps.numeroIci === true, ...(code?.etat === 'ok' ? { codeBon: code } : {}) } });
+    const note = !d.change || await siPossible(async () => { await garderPlaces(env, licence.n, d.p, [licence.f, fiche?.jusqua]); return true; });
+    if (code?.etat === 'ok' && d.reponse.etatNumero === 'ok' && note) await siPossible(() => env.LICENCES.delete('codenum:' + licence.n));
+    return { inst, strict, arret7: false, ...d.reponse, ...(code ? { codeNumero: code.etat } : {}) }; // arret7 : arrêt après 7 jours sans vérification, pas encore allumé
   } catch (_) { return { inst, strict: false, arret7: false, place: 'ok', max }; } // mémoire illisible : un client en règle n'est jamais arrêté
 }
 
@@ -199,7 +214,7 @@ async function traiterPlaces(env, corps, licence, fiche, maintenant) {
 // POST /licence/admin, corps { jeton: "ZTIA1.<{ t:'admin', op, le, numero?, jusqua?, message?, revoquee? }>.<signature> }".
 // Seul le détenteur de la clé privée (le générateur de licences de ZTi) peut signer : pas de mot de passe.
 // Jeton valable 2 minutes (une demande captée ne peut pas être rejouée plus tard).
-// op : liste | droits { max, limite } | place-retirer { id } | numero-retirer { whatsapp } | places-zero | prolonger | message | revoquer | delier | livrer | oublier | message-essai (postes en essai : appareil, cle, message).
+// op : liste | droits { max, limite } | place-retirer { id } | numero-retirer { whatsapp } | code-numero { whatsapp, ancien } | prolonger | message | revoquer | delier | livrer | oublier | message-essai (postes en essai : appareil, cle, message).
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '86400' };
 const jsonCors = (corps, statut = 200) => new Response(JSON.stringify(corps), {
   status: statut, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS }
@@ -221,7 +236,7 @@ export async function traiterAdmin(requete, env, options = {}) {
   if (!(Math.abs(maintenant - Number(c.le)) <= FRAICHEUR_ADMIN)) return jsonCors({ erreur: 'demande périmée (vérifiez l\'heure du PC)' }, 403);
 
   if (c.op === 'liste') {
-    const numeros = new Set(), fiches = [], essais = [], messages = {}, places = {};
+    const numeros = new Set(), fiches = [], essais = [], messages = {}, places = {}, codes = {};
     let curseur;
     do {
       const page = await env.LICENCES.list({ cursor: curseur }); // une seule liste pour les licences et les essais
@@ -229,15 +244,16 @@ export async function traiterAdmin(requete, env, options = {}) {
       for (const k of page.keys) {
         if (k.name.startsWith('essai:') && k.metadata) { const { preuve, autre, ...e } = k.metadata; essais.push({ appareil: k.name.slice(6), ...e, ...(autre ? { autreClient: autre.client } : {}), ...(preuve ? { prouve: true } : {}) }); }
         if (k.name.startsWith('message-essai:') && k.metadata?.message) messages[k.name.slice(14)] = k.metadata;
+        if (k.name.startsWith('codenum:') && k.metadata?.fin > maintenant) codes[k.name.slice(8)] = k.metadata;
         if (k.name.startsWith('places:') && k.metadata) places[k.name.slice(7)] = k.metadata;
         const m = k.name.match(/^(?:licence|decision|liberation):(.+)$/); if (m) numeros.add(m[1]);
       }
       curseur = page.list_complete ? null : page.cursor;
     } while (curseur);
-    for (const numero of numeros) { const { fiche } = await lireFiche(env, numero); if (fiche) { if (fiche.message && !messageVivant(fiche, maintenant)) { delete fiche.message; delete fiche.messageFin; } fiches.push({ numero, ...fiche, ...(places[numero] ? { places: places[numero] } : {}) }); } }
+    for (const numero of numeros) { const { fiche } = await lireFiche(env, numero); if (fiche) { if (fiche.message && !messageVivant(fiche, maintenant)) { delete fiche.message; delete fiche.messageFin; } fiches.push({ numero, ...fiche, ...(places[numero] ? { places: places[numero] } : {}), ...(codes[numero] ? { codeNum: codes[numero] } : {}) }); } }
     let revoquees = [];
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
-    return jsonCors({ fiches, essais: essais.filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)).map(e => messageVivant(messages[e.appareil], maintenant) ? { ...e, ...messages[e.appareil] } : e), messagesEssai: true, dureeMessage: true, navigateurs: true, revoqueesFichier: revoquees, le: maintenant });
+    return jsonCors({ fiches, essais: essais.filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)).map(e => messageVivant(messages[e.appareil], maintenant) ? { ...e, ...messages[e.appareil] } : e), messagesEssai: true, dureeMessage: true, navigateurs: true, codeNumero: true, revoqueesFichier: revoquees, le: maintenant });
   }
   // Postes en version d'essai : livrer la licence au poste (sans clé à recopier), ou oublier le poste.
   if (c.op === 'livrer' || c.op === 'oublier' || c.op === 'message-essai') {
@@ -294,8 +310,14 @@ export async function traiterAdmin(requete, env, options = {}) {
       const p = await lirePlaces(), w = lireNumeroWa(c.whatsapp); if (!p.numeros.some(x => x.numero === w)) return jsonCors({ erreur: 'ce numéro n\'est plus sur la licence' }, 404);
       p.numeros = p.numeros.filter(x => x.numero !== w); return rangerPlaces(p);
     }
-    case 'places-zero': { // le client a déjà remplacé un numéro ce mois-ci : ZTi lui en permet un autre
-      const p = await lirePlaces(); p.chgNum = []; p.gestes = []; return rangerPlaces(p);
+    case 'code-numero': { // le code n'est donné qu'une fois, à ZTi ; le serveur n'en garde que l'empreinte. Un nouveau code remplace l'ancien.
+      const p = await lirePlaces(), w = lireNumeroWa(c.whatsapp), ancien = lireNumeroWa(c.ancien), fin = maintenant + CODE_NUM_S * 1000;
+      if (!w) return jsonCors({ erreur: 'numéro WhatsApp invalide' }, 400);
+      if (p.numeros.some(x => x.numero === w)) return jsonCors({ erreur: 'ce numéro est déjà sur la licence' }, 409);
+      if (!p.numeros.some(x => x.numero === ancien)) return jsonCors({ erreur: 'le numéro à remplacer n\'est plus sur la licence' }, 404);
+      const code = Array.from(crypto.getRandomValues(new Uint8Array(8)), o => LETTRES[o % 32]).join('');
+      await env.LICENCES.put('codenum:' + numero, JSON.stringify({ h: await empreinteCode(numero, code), w, ancien, fin, essais: 0 }), { expirationTtl: CODE_NUM_S, metadata: { w, fin } });
+      return jsonCors({ ok: true, code: code.slice(0, 4) + '-' + code.slice(4), fin });
     }
     case 'prolonger': {
       if (c.jusqua === null || c.jusqua === '') { const f = { ...fiche }; delete f.jusqua; return garder(f); }
@@ -314,7 +336,7 @@ export async function traiterAdmin(requete, env, options = {}) {
       return garder(f);
     }
     case 'delier': // efface la fiche : la licence peut être réactivée (libération annulée, poste oublié)
-      await Promise.all(['licence:', 'decision:', 'liberation:', 'places:'].map(p => env.LICENCES.delete(p + numero)));
+      await Promise.all(['licence:', 'decision:', 'liberation:', 'places:', 'codenum:'].map(p => env.LICENCES.delete(p + numero)));
       if (fiche.appareil && (await env.LICENCES.get('poste:' + fiche.appareil, 'json'))?.n === numero) await env.LICENCES.delete('poste:' + fiche.appareil);
       return jsonCors({ ok: true, efface: numero });
     default:
