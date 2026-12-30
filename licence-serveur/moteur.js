@@ -15,7 +15,7 @@ export const CLE_PUBLIQUE = {"kty":"EC","crv":"P-256","x":"hA_joO1EJUWXC9kvqyIHY
 // la bascule, seules acceptées avec l'ancienne clé. Ces trois lignes sont remplies par « inverser.py ».
 export const CLE_REPONSES = {"kty":"EC","crv":"P-256","x":"wUDy_SVe8RhmD6FcqsOqmk5ToII51bQ3ZS2e7oSlOCY","y":"L2QV7N_mazh1f_Ja_oMwnEKYeatHIXC_TcuaHS71HX4"};
 export const LICENCES_AVANT = ["c4049b0bdcb20c556322c82286dc40a4f9bb44f3b2d7c11229d140adce0254c9"];
-export const VERSION_MOTEUR = '2026-12-28';
+export const VERSION_MOTEUR = '2026-12-30b';
 export const ACTIONS = ['activer', 'verifier', 'liberer'];
 const FORMAT_APPAREIL = /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 const UN_JOUR = 24 * 3600e3;
@@ -78,7 +78,10 @@ const json = (corps, statut = 200) => new Response(JSON.stringify(corps), {
 // ne réécrit jamais. Avant, un passage parti d'une lecture un peu ancienne pouvait effacer une révocation ou une prolongation.
 //   « licence:<n> » : passages du poste ; « decision:<n> » : { jusqua?, message?, revoquee? } ; « liberation:<n> » : { libereeLe }.
 // Les fiches d'avant gardent leurs anciens champs : ils comptent tant qu'aucune décision n'est rangée à part.
-const CHAMPS_DECISION = ['jusqua', 'message', 'revoquee'];
+const CHAMPS_DECISION = ['jusqua', 'message', 'messageFin', 'revoquee', 'navMax', 'limite'];
+// Message de ZTi avec une durée (29/12/2026) : « messageFin » = heure de fin ; absent = affiché jusqu'à ce que ZTi le retire.
+const messageVivant = (f, maintenant) => (f?.message && !(f.messageFin && f.messageFin <= maintenant) ? f.message : '');
+const finDuMessage = (c, maintenant) => { const n = Number(c.messageFin); return n > maintenant && n < maintenant + 400 * 864e5 ? Math.floor(n) : 0; };
 export function reunir(passage, decision, liberation) {
   if (!passage && !decision && !liberation) return null;
   const f = { ...(passage || {}) };
@@ -97,6 +100,11 @@ function passageSeul(ecrire, passage, decision) {
   return f;
 }
 
+// 30/12/2026 : comparées nombre par nombre (1.18.10 après 1.18.9). Deux navigateurs du même PC peuvent avoir deux versions : on garde
+// la plus récente, sinon chacun réécrirait la fiche à chaque contrôle.
+const rangVersion = v => String(v || '').split('.').slice(0, 4).reduce((t, x) => t * 10000 + (parseInt(x, 10) || 0), 0) * 10000 ** Math.max(0, 4 - String(v || '').split('.').length);
+const plusRecente = (a, b) => rangVersion(a) > rangVersion(b);
+
 // Décide le statut. Renvoie { statut, jusqua, message, ecrire } ; ecrire = nouvelle fiche à garder (ou null).
 export function decider({ action, licence, appareil, fiche, revoquees, maintenant, version }) {
   const n = licence.n;
@@ -106,18 +114,92 @@ export function decider({ action, licence, appareil, fiche, revoquees, maintenan
   if (action === 'liberer') return { statut: 'liberee', message: '', ecrire: { ...(fiche || {}), appareil, liberee: true, libereeLe: maintenant } };
   // Type et dates lus dans la clé signée envoyée par le programme : la Gestion affiche le temps restant sans le registre.
   const dates = { client: licence.c, debut: licence.d, fin: licence.f, ...(licence.j ? { jours: licence.j } : { mois: licence.m }) };
-  const aEcrire = !fiche || !fiche.vuLe || fiche.fin !== licence.f || maintenant - fiche.vuLe >= PASSAGE_MS || fiche.version !== version;
+  const aEcrire = !fiche || !fiche.vuLe || fiche.fin !== licence.f || maintenant - fiche.vuLe >= PASSAGE_MS || plusRecente(version, fiche.version);
   return {
-    statut: 'active', jusqua: fiche?.jusqua || null, message: fiche?.message || '',
-    ecrire: aEcrire ? { ...(fiche || {}), ...dates, appareil, activeLe: fiche?.activeLe || maintenant, vuLe: maintenant, version } : null
+    statut: 'active', jusqua: fiche?.jusqua || null, message: messageVivant(fiche, maintenant),
+    ecrire: aEcrire ? { ...(fiche || {}), ...dates, appareil, activeLe: fiche?.activeLe || maintenant, vuLe: maintenant, version: plusRecente(fiche?.version, version) ? fiche.version : version } : null
   };
+}
+
+// ---------------------------------------------------------------- navigateurs et numéros WhatsApp d'une licence (30/12/2026, décisions de M. Meukam)
+// Une licence = un PC, et 1, 2 ou 3 navigateurs (autant de numéros). Le navigateur est noté UNE fois, à sa première utilisation :
+// ensuite le serveur lit seulement, sans rien écrire. Un numéro sert dans un seul navigateur à la fois.
+// Licence complète : comme WhatsApp Web, « rester là-bas » ou « utiliser ici » (prendre = navigateur à quitter), sans compteur.
+// Mémoire « places:<n> » : { ids: [{ id, marque, depuis }], numeros: [{ numero, id, depuis }], chgNum: [ms], retires: [id], gestes: [ms] }.
+// retires : navigateurs retirés par ZTi ; ils ne reprennent pas seuls la place laissée à un autre.
+// gestes : garde-fou des écritures gratuites (30 par jour et par licence), jamais une sanction montrée au client.
+// La limite ne compte que si « strict » : licence dont la clé porte « nav », ou limite mise par ZTi (decision.limite 'oui' / 'non').
+const FORMAT_INST = /^[A-Za-z0-9_-]{20,100}$/, MARQUES = ['Chrome', 'Edge', 'Opera', 'Brave'];
+const MOIS_MS = 30 * UN_JOUR, CHANGEMENTS_NUM = 1, GESTES_JOUR = 30;
+const lireNumeroWa = v => { const n = String(v ?? '').replace(/\D/g, ''); return n.length >= 8 && n.length <= 15 ? n : ''; };
+const de1a3 = v => { const n = Number(v); return Number.isInteger(n) && n >= 1 && n <= 3 ? n : 0; };
+export const droitsDe = (licence, fiche) => ({ max: de1a3(fiche?.navMax) || de1a3(licence?.nav) || 1, strict: fiche?.limite ? fiche.limite === 'oui' : !!de1a3(licence?.nav) });
+const placesPropres = p => ({ ids: p?.ids || [], retires: p?.retires || [], numeros: p?.numeros || [], chgNum: p?.chgNum || [], gestes: p?.gestes || [] });
+// Gardé jusqu'à 120 jours après la fin de la licence. L'étiquette (metadata) évite une lecture par licence dans la liste de la Gestion.
+async function garderPlaces(env, numero, p, fins) {
+  const fin = Math.max(0, ...fins.map(f => Date.parse(f + 'T23:59:59Z') || 0)), { retires, gestes, ...metadata } = p;
+  await env.LICENCES.put('places:' + numero, JSON.stringify(p), { metadata, ...(fin ? { expiration: Math.floor(Math.max(fin, Date.now()) / 1000) + 120 * 86400 } : {}) });
+}
+const oterNavigateur = (p, id) => { p.ids = p.ids.filter(x => x.id !== id); p.retires = [...p.retires.filter(x => x !== id), id].slice(-10); for (const x of p.numeros) if (x.id === id) x.id = ''; };
+
+// Décide la place du navigateur et du numéro. Ne lit et n'écrit rien : renvoie { p, change, reponse }.
+export function deciderPlaces({ avant, id, marque, numeroWa, gestes = {}, max, maintenant }) {
+  const p = structuredClone(placesPropres(avant)); let change = false;
+  p.chgNum = p.chgNum.filter(t => maintenant - t < MOIS_MS); p.gestes = p.gestes.filter(t => maintenant - t < UN_JOUR); // l'oubli seul ne vaut pas une écriture
+  const libre = p.gestes.length < GESTES_JOUR, compter = () => { p.gestes.push(maintenant); change = true; };
+  const moi = () => p.ids.findIndex(x => x.id === id), aPlace = () => moi() >= 0 && moi() < max, neuf = { id, marque, depuis: maintenant };
+  if (moi() < 0 && p.ids.length < max && !p.retires.includes(id)) { p.ids.push(neuf); change = true; }
+  if (!aPlace() && gestes.prendre && libre) { // « Utiliser ici » ; une place est libre (retiré par ZTi) : rien à quitter
+    const quitte = p.ids.findIndex(x => x.id === gestes.prendre && x.id !== id);
+    if (p.ids.length < max || (quitte >= 0 && quitte < max)) {
+      if (p.ids.length < max) p.ids = [...p.ids.filter(x => x.id !== id), neuf];
+      else { // le nouveau prend la place et les numéros du navigateur quitté, dans le même geste
+        p.ids[quitte] = neuf; p.ids = p.ids.filter((x, k) => k === quitte || x.id !== id);
+        for (const x of p.numeros) if (x.id === gestes.prendre) x.id = id;
+      }
+      p.retires = p.retires.filter(x => x !== id); compter();
+    }
+  }
+  const place = aPlace() ? 'ok' : 'prise';
+  let etatNumero;
+  if (place === 'ok' && !numeroWa) etatNumero = 'illisible';
+  else if (place === 'ok') {
+    const i = p.numeros.findIndex(x => x.numero === numeroWa), x = p.numeros[i];
+    if (x && i < max) {
+      if (x.id && x.id !== id && p.ids.some(y => y.id === x.id) && !(gestes.numeroIci && libre)) etatNumero = 'ailleurs';
+      else { etatNumero = 'ok'; if (x.id !== id) { x.id = id; compter(); } }
+    } else if (p.numeros.length < max && (!p.numeros.length || gestes.ajouterNumero)) { p.numeros.push({ numero: numeroWa, id, depuis: maintenant }); etatNumero = 'ok'; change = true; }
+    else if (p.numeros.length < max) etatNumero = 'a-ajouter';
+    else {
+      const ancien = p.numeros.findIndex(y => y.numero === gestes.remplacerNumero);
+      if (gestes.remplacerNumero && ancien >= 0 && ancien < max && p.chgNum.length < CHANGEMENTS_NUM) {
+        p.numeros[ancien] = { numero: numeroWa, id, depuis: maintenant }; p.numeros = p.numeros.filter((y, k) => k === ancien || y.numero !== numeroWa);
+        p.chgNum.push(maintenant); etatNumero = 'ok'; change = true;
+      } else etatNumero = 'refuse';
+    }
+  }
+  const nom = i => p.ids.find(x => x.id === i)?.marque || '', resteNum = Math.max(0, CHANGEMENTS_NUM - p.chgNum.length);
+  return { p, change, reponse: { place, max, navigateurs: p.ids.map(x => ({ id: x.id, marque: x.marque, depuis: x.depuis, ici: x.id === id })),
+    ...(etatNumero ? { etatNumero } : {}), ...(place === 'ok' ? { numeros: p.numeros.map(x => ({ numero: x.numero, marque: nom(x.id), ici: x.id === id })) } : {}), // sans place, les numéros ne sont pas montrés
+    resteNum, prochain: resteNum ? 0 : Math.min(...p.chgNum) + MOIS_MS } };
+}
+// Programme d'avant la 1.18.10 (sans « inst ») : aucune limite, réponse d'avant.
+async function traiterPlaces(env, corps, licence, fiche, maintenant) {
+  const inst = String(corps?.inst || ''); if (!FORMAT_INST.test(inst)) return {};
+  const { max, strict } = droitsDe(licence, fiche), id = enB64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('zti-inst|' + inst))).slice(0, 12);
+  try {
+    const d = deciderPlaces({ avant: await env.LICENCES.get('places:' + licence.n, 'json'), id, marque: MARQUES.includes(corps.marque) ? corps.marque : 'autre', numeroWa: lireNumeroWa(corps.numeroWa), max, maintenant,
+      gestes: { ...(corps.prendre !== undefined ? { prendre: String(corps.prendre) } : {}), ajouterNumero: corps.ajouterNumero === true, numeroIci: corps.numeroIci === true, remplacerNumero: lireNumeroWa(corps.remplacerNumero) } });
+    if (d.change) await siPossible(() => garderPlaces(env, licence.n, d.p, [licence.f, fiche?.jusqua]));
+    return { inst, strict, arret7: false, ...d.reponse }; // arret7 : arrêt après 7 jours sans vérification, pas encore allumé
+  } catch (_) { return { inst, strict: false, arret7: false, place: 'ok', max }; } // mémoire illisible : un client en règle n'est jamais arrêté
 }
 
 // ---------------------------------------------------------------- administration (19/12/2026)
 // POST /licence/admin, corps { jeton: "ZTIA1.<{ t:'admin', op, le, numero?, jusqua?, message?, revoquee? }>.<signature> }".
 // Seul le détenteur de la clé privée (le générateur de licences de ZTi) peut signer : pas de mot de passe.
 // Jeton valable 2 minutes (une demande captée ne peut pas être rejouée plus tard).
-// op : liste | prolonger | message | revoquer | delier | livrer | oublier (postes en essai : appareil, cle).
+// op : liste | droits { max, limite } | place-retirer { id } | numero-retirer { whatsapp } | places-zero | prolonger | message | revoquer | delier | livrer | oublier | message-essai (postes en essai : appareil, cle, message).
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-max-age': '86400' };
 const jsonCors = (corps, statut = 200) => new Response(JSON.stringify(corps), {
   status: statut, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS }
@@ -139,31 +221,48 @@ export async function traiterAdmin(requete, env, options = {}) {
   if (!(Math.abs(maintenant - Number(c.le)) <= FRAICHEUR_ADMIN)) return jsonCors({ erreur: 'demande périmée (vérifiez l\'heure du PC)' }, 403);
 
   if (c.op === 'liste') {
-    const numeros = new Set(), fiches = [], essais = [];
+    const numeros = new Set(), fiches = [], essais = [], messages = {}, places = {};
     let curseur;
     do {
       const page = await env.LICENCES.list({ cursor: curseur }); // une seule liste pour les licences et les essais
       // La liste de Cloudflare suit les effacements avec environ une minute de retard : une fiche vide est ignorée.
       for (const k of page.keys) {
-        if (k.name.startsWith('essai:') && k.metadata) { const { preuve, ...e } = k.metadata; essais.push({ appareil: k.name.slice(6), ...e, ...(preuve ? { prouve: true } : {}) }); }
+        if (k.name.startsWith('essai:') && k.metadata) { const { preuve, autre, ...e } = k.metadata; essais.push({ appareil: k.name.slice(6), ...e, ...(autre ? { autreClient: autre.client } : {}), ...(preuve ? { prouve: true } : {}) }); }
+        if (k.name.startsWith('message-essai:') && k.metadata?.message) messages[k.name.slice(14)] = k.metadata;
+        if (k.name.startsWith('places:') && k.metadata) places[k.name.slice(7)] = k.metadata;
         const m = k.name.match(/^(?:licence|decision|liberation):(.+)$/); if (m) numeros.add(m[1]);
       }
       curseur = page.list_complete ? null : page.cursor;
     } while (curseur);
-    for (const numero of numeros) { const { fiche } = await lireFiche(env, numero); if (fiche) fiches.push({ numero, ...fiche }); }
+    for (const numero of numeros) { const { fiche } = await lireFiche(env, numero); if (fiche) { if (fiche.message && !messageVivant(fiche, maintenant)) { delete fiche.message; delete fiche.messageFin; } fiches.push({ numero, ...fiche, ...(places[numero] ? { places: places[numero] } : {}) }); } }
     let revoquees = [];
     try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), clePublique); } catch (_) {}
-    return jsonCors({ fiches, essais: essais.filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)), revoqueesFichier: revoquees, le: maintenant });
+    return jsonCors({ fiches, essais: essais.filter(e => !fiches.some(f => f.appareil === e.appareil && !f.liberee && f.activeLe >= e.depuis)).map(e => messageVivant(messages[e.appareil], maintenant) ? { ...e, ...messages[e.appareil] } : e), messagesEssai: true, dureeMessage: true, navigateurs: true, revoqueesFichier: revoquees, le: maintenant });
   }
   // Postes en version d'essai : livrer la licence au poste (sans clé à recopier), ou oublier le poste.
-  if (c.op === 'livrer' || c.op === 'oublier') {
+  if (c.op === 'livrer' || c.op === 'oublier' || c.op === 'message-essai') {
     const appareil = String(c.appareil || '').trim().toUpperCase();
     if (!FORMAT_APPAREIL.test(appareil)) return jsonCors({ erreur: 'code de l\'appareil invalide' }, 400);
-    if (c.op === 'oublier') { await oublierEssai(env, appareil); return jsonCors({ ok: true, oublie: appareil }); }
+    if (c.op === 'oublier') { await Promise.all([oublierEssai(env, appareil), env.LICENCES.delete('poste:' + appareil)]); return jsonCors({ ok: true, oublie: appareil }); }
+    if (c.op === 'message-essai') {
+      const message = propre(c.message, 200), fin = finDuMessage(c, maintenant), m = { message, ...(fin ? { messageFin: fin } : {}) };
+      if (!message) await env.LICENCES.delete('message-essai:' + appareil);
+      else {
+        if (!(await env.LICENCES.get('essai:' + appareil, 'json'))) return jsonCors({ erreur: 'ce poste n\'est pas connu du serveur en version d\'essai' }, 404);
+        await env.LICENCES.put('message-essai:' + appareil, JSON.stringify(m), { expirationTtl: GARDE_ESSAI_S, metadata: m });
+      }
+      return jsonCors({ ok: true, message });
+    }
     const l = lireJeton(c.cle, 'ZTIP1');
     if (!l || !(await licenceBonne(clePublique, l)) || l.contenu?.a !== appareil) return jsonCors({ erreur: 'cette clé n\'est pas faite pour ce poste' }, 400);
     const f = await env.LICENCES.get('essai:' + appareil, 'json');
     if (!f) return jsonCors({ erreur: 'ce poste n\'est pas connu du serveur en version d\'essai : envoyez la clé au client par WhatsApp' }, 404);
+    // Programme réinstallé depuis : la clé n'arriverait jamais. ZTi confirme, et elle va à la dernière installation.
+    if (f.autre?.preuve && f.autrePosteLe > f.vuLe) {
+      if (!c.derniere) return jsonCors({ erreur: 'le programme a été réinstallé depuis : confirmez l\'envoi à la dernière installation', autreInstallation: true, client: f.autre.client || '' }, 409);
+      f.preuve = f.autre.preuve; if (f.autre.client) f.client = f.autre.client;
+      delete f.autre; delete f.autrePosteLe; f.vuLe = maintenant;
+    }
     // La clé est rangée à part : une déclaration du poste au même moment ne peut pas l'écraser.
     await env.LICENCES.put('livraison:' + appareil, String(c.cle).replace(/\s+/g, ''), { expirationTtl: GARDE_ESSAI_S });
     await garderEssai(env, appareil, { ...f, livree: l.contenu.n });
@@ -178,15 +277,36 @@ export async function traiterAdmin(requete, env, options = {}) {
     await env.LICENCES.put('decision:' + numero, JSON.stringify(decision)); // même vide : elle remplace les anciens champs
     return jsonCors({ ok: true, fiche: { numero, ...f } });
   };
+  const lirePlaces = async () => placesPropres(await env.LICENCES.get('places:' + numero, 'json'));
+  const rangerPlaces = async p => { await garderPlaces(env, numero, p, [fiche.fin, fiche.jusqua]); const { retires, gestes, ...places } = p; return jsonCors({ ok: true, places }); };
   switch (c.op) {
+    case 'droits': { // 1, 2 ou 3 : le même nombre pour les navigateurs et les numéros
+      if (!de1a3(c.max)) return jsonCors({ erreur: 'choisissez 1, 2 ou 3' }, 400);
+      const p = await lirePlaces(); // une place de plus : un navigateur retiré avant peut revenir seul
+      if (p.retires.length && de1a3(c.max) > droitsDe(null, fiche).max) { p.retires = []; await rangerPlaces(p); }
+      return garder({ ...fiche, navMax: de1a3(c.max), ...(typeof c.limite === 'boolean' ? { limite: c.limite ? 'oui' : 'non' } : {}) });
+    }
+    case 'place-retirer': {
+      const p = await lirePlaces(); if (!p.ids.some(x => x.id === c.id)) return jsonCors({ erreur: 'ce navigateur n\'est plus sur la licence' }, 404);
+      oterNavigateur(p, c.id); return rangerPlaces(p);
+    }
+    case 'numero-retirer': {
+      const p = await lirePlaces(), w = lireNumeroWa(c.whatsapp); if (!p.numeros.some(x => x.numero === w)) return jsonCors({ erreur: 'ce numéro n\'est plus sur la licence' }, 404);
+      p.numeros = p.numeros.filter(x => x.numero !== w); return rangerPlaces(p);
+    }
+    case 'places-zero': { // le client a déjà remplacé un numéro ce mois-ci : ZTi lui en permet un autre
+      const p = await lirePlaces(); p.chgNum = []; p.gestes = []; return rangerPlaces(p);
+    }
     case 'prolonger': {
       if (c.jusqua === null || c.jusqua === '') { const f = { ...fiche }; delete f.jusqua; return garder(f); }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(String(c.jusqua))) return jsonCors({ erreur: 'date invalide (AAAA-MM-JJ)' }, 400);
+      const p = await env.LICENCES.get('places:' + numero, 'json');
+      if (p) await siPossible(() => garderPlaces(env, numero, placesPropres(p), [fiche.fin, c.jusqua])); // sinon la liste s'effacerait 120 jours après l'ancienne date
       return garder({ ...fiche, jusqua: c.jusqua });
     }
     case 'message': {
       const m = String(c.message || '').slice(0, 200);
-      const f = { ...fiche, message: m }; if (!m) delete f.message;
+      const f = { ...fiche, message: m, messageFin: finDuMessage(c, maintenant) }; if (!f.messageFin || !m) delete f.messageFin; if (!m) delete f.message;
       return garder(f);
     }
     case 'revoquer': {
@@ -194,7 +314,8 @@ export async function traiterAdmin(requete, env, options = {}) {
       return garder(f);
     }
     case 'delier': // efface la fiche : la licence peut être réactivée (libération annulée, poste oublié)
-      await Promise.all(['licence:', 'decision:', 'liberation:'].map(p => env.LICENCES.delete(p + numero)));
+      await Promise.all(['licence:', 'decision:', 'liberation:', 'places:'].map(p => env.LICENCES.delete(p + numero)));
+      if (fiche.appareil && (await env.LICENCES.get('poste:' + fiche.appareil, 'json'))?.n === numero) await env.LICENCES.delete('poste:' + fiche.appareil);
       return jsonCors({ ok: true, efface: numero });
     default:
       return jsonCors({ erreur: 'opération inconnue' }, 400);
@@ -392,7 +513,7 @@ export async function traiterDemande(requete, env, options = {}) {
 // ---------------------------------------------------------------- postes en version d'essai (23/12/2026)
 // POST /licence/essai { appareil, version, depuis, client?, whatsapp?, courriel? } : le poste en essai se déclare
 // (au démarrage, puis une fois par jour). Réponse SIGNÉE { reponse, signature }, contenu
-// { appareil, statut: 'essai', depuis, le, cle? } ; cle = licence livrée par ZTi, à valider comme une clé saisie.
+// { appareil, statut: 'essai', depuis, le, cle?, message? }, ou { appareil, statut: 'licence', le } si ce PC a déjà une licence en cours ; cle = licence livrée par ZTi, à valider comme une clé saisie.
 // Mémoire « essai:<appareil> » : { depuis, vuLe, version, client?, whatsapp?, courriel?, livree? } ; « livraison:<appareil> » : la clé
 // livrée. Effacées à l'activation d'une licence sur ce poste, ou après 120 jours sans nouvelles. La fiche est aussi
 // dans les métadonnées, pour lister sans relire chaque fiche.
@@ -403,7 +524,8 @@ const propre = (v, max) => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' '
 async function garderEssai(env, appareil, f) {
   await env.LICENCES.put('essai:' + appareil, JSON.stringify(f), { expirationTtl: GARDE_ESSAI_S, metadata: f });
 }
-const oublierEssai = (env, appareil) => Promise.all(['essai:', 'livraison:'].map(p => env.LICENCES.delete(p + appareil)));
+// « message-essai:<appareil> » (29/12/2026) : message de ZTi pour un poste en essai, rangé à part pour qu'une déclaration au même moment ne l'écrase pas.
+const oublierEssai = (env, appareil) => Promise.all(['essai:', 'livraison:', 'message-essai:'].map(p => env.LICENCES.delete(p + appareil)));
 // Compteur par adresse Internet dans le cache de Cloudflare : l'adresse n'est pas gardée dans la mémoire.
 async function limiteurCache(requete, nom = 'essai', max = NOUVEAUX_ESSAIS_PAR_HEURE) {
   try {
@@ -413,6 +535,26 @@ async function limiteurCache(requete, nom = 'essai', max = NOUVEAUX_ESSAIS_PAR_H
     await caches.default.put(cle, new Response(String(n + 1), { headers: { 'cache-control': 'max-age=3600' } }));
   } catch (_) {}
   return true;
+}
+
+// « poste:<appareil> » (29/12/2026) : { n, f, depuis } = dernière licence active de ce PC et début de son premier essai.
+// Un PC qui a une licence en cours ne reçoit plus d'essai ; licence finie : son ancien essai compte toujours, il n'en a pas un nouveau.
+async function noterPoste(env, appareil, licence, maintenant) {
+  const p = await env.LICENCES.get('poste:' + appareil, 'json');
+  if (p?.n === licence.n && p.f === licence.f) return;
+  const essai = await env.LICENCES.get('essai:' + appareil, 'json');
+  const depuis = Math.min(...[p?.depuis, essai?.depuis, maintenant].filter(x => x > 0));
+  await env.LICENCES.put('poste:' + appareil, JSON.stringify({ n: licence.n, f: licence.f, depuis }));
+}
+async function licenceEnCours(env, appareil, poste, options, maintenant) {
+  if (!poste?.n) return false;
+  const { fiche } = await lireFiche(env, poste.n);
+  if (!fiche || fiche.revoquee || fiche.liberee || fiche.appareil !== appareil) return false;
+  const fin = [poste.f, fiche.jusqua].filter(Boolean).sort().at(-1) || '';
+  if (!(Date.parse(fin + 'T23:59:59Z') + 12 * 3600e3 >= maintenant)) return false;
+  let revoquees = [];
+  try { revoquees = await revocationsDuFichier(await (options.lireEtat ? options.lireEtat() : ''), options.clePublique || CLE_PUBLIQUE); } catch (_) {}
+  return !revoquees.includes(poste.n);
 }
 
 export async function traiterEssai(requete, env, options = {}) {
@@ -432,21 +574,29 @@ export async function traiterEssai(requete, env, options = {}) {
   const secret = typeof corps?.preuve === 'string' && /^[A-Za-z0-9_-]{20,100}$/.test(corps.preuve) ? corps.preuve : '';
   const preuve = secret ? enB64u(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('zti-essai|' + appareil + '|' + secret))) : '';
   const etranger = !!fiche?.preuve && !egal(fiche.preuve, preuve);
+  const poste = await siPossible(() => env.LICENCES.get('poste:' + appareil, 'json'));
+  const enCours = !!(await siPossible(() => licenceEnCours(env, appareil, poste, options, maintenant)));
   const annonce = Number(corps?.depuis);
   const debut = annonce > maintenant - 400 * UN_JOUR && annonce <= maintenant ? Math.floor(annonce) : maintenant;
   const courriel = propre(corps?.courriel, 120).toLowerCase(), whatsapp = String(corps?.whatsapp ?? '').replace(/\D/g, '').slice(0, 15);
   const infos = { version: propre(corps?.version, 20), client: propre(corps?.client, 80), whatsapp: whatsapp.length >= 8 ? whatsapp : '', courriel: courrielValide(courriel) ? courriel : '' };
   for (const k of Object.keys(infos)) if (!infos[k]) delete infos[k]; // un champ absent ne vide pas ce qui est connu
   if (preuve) infos.preuve = preuve;
-  const depuis = etranger ? fiche.depuis : Math.min(fiche?.depuis || debut, debut); // réinstaller ne rajeunit pas l'essai
+  const depuis = etranger ? fiche.depuis : Math.min(fiche?.depuis || debut, debut, (!enCours && poste?.depuis) || debut); // réinstaller ne rajeunit pas l'essai
+  if (enCours) infos.licenceEnCours = poste.n; // la Gestion voit « réinstallé, attend sa licence »
   const change = !!fiche && (Object.keys(infos).some(k => infos[k] !== fiche[k]) || depuis !== fiche.depuis);
   // Peu d'écritures : une par demi-journée ; un changement compte tout de suite si le client était inconnu, sinon après 1 h.
   // Licence livrée : rien n'est réécrit, car le poste l'active aussitôt et l'effacement qui suit pourrait se perdre.
   const cle = fiche && !etranger ? await env.LICENCES.get('livraison:' + appareil) : null;
-  if (etranger) { if (!(maintenant - (fiche.autrePosteLe || 0) < UN_JOUR)) await siPossible(() => garderEssai(env, appareil, { ...fiche, autrePosteLe: maintenant })); }
+  if (etranger) { // la dernière installation est notée à part ; elle ne reçoit une clé que si ZTi la choisit (livrer, derniere: true)
+    const vu = maintenant - (fiche.autrePosteLe || 0), nouvelle = preuve && fiche.autre?.preuve !== preuve;
+    if (vu >= UN_JOUR || (nouvelle && vu >= 60e3)) await siPossible(() => garderEssai(env, appareil, { ...fiche, autrePosteLe: maintenant, ...(preuve ? { autre: { preuve, client: infos.client || '' } } : {}) }));
+  }
   else if (!cle && (!fiche || maintenant - fiche.vuLe >= PASSAGE_MS || (change && ((infos.client && !fiche.client) || (infos.preuve && !fiche.preuve) || maintenant - fiche.vuLe >= 3600e3))))
     await siPossible(() => garderEssai(env, appareil, { ...(fiche || {}), ...infos, depuis, vuLe: maintenant }));
-  const reponse = texteB64u(JSON.stringify({ appareil, statut: 'essai', depuis, le: maintenant, ...(cle ? { cle } : {}) }));
+  const message = fiche && !etranger && !cle && !enCours ? messageVivant(await siPossible(() => env.LICENCES.get('message-essai:' + appareil, 'json')), maintenant) : null;
+  const reponse = texteB64u(JSON.stringify(enCours && !cle ? { appareil, statut: 'licence', le: maintenant }
+    : { appareil, statut: 'essai', depuis, le: maintenant, ...(cle ? { cle } : {}), ...(message ? { message } : {}) }));
   let clePrivee;
   try { clePrivee = await clePriveeDepuis(secretServeur(env)); } catch (_) { return jsonC(requete, { erreur: 'Service mal configuré.' }, 503); }
   const signature = enB64u(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, clePrivee, new TextEncoder().encode(reponse)));
@@ -491,12 +641,15 @@ export async function traiter(requete, env, action, options = {}) {
       if (action === 'liberer') await env.LICENCES.put('liberation:' + numero, JSON.stringify({ libereeLe: maintenant })); // doit être notée pour être annoncée
       await siPossible(noter);
     }
+    if (decision.statut === 'active') await siPossible(() => noterPoste(env, appareil, j.contenu, maintenant)); // avant l'oubli de l'essai : son début est gardé
+    if (decision.statut === 'active') decision.places = await traiterPlaces(env, corps, j.contenu, fiche, maintenant);
     if (action === 'activer' && decision.statut === 'active') await siPossible(() => oublierEssai(env, appareil)); // le poste n'est plus en essai
   }
 
   const reponse = texteB64u(JSON.stringify({
     numero, appareil, statut: decision.statut, le: maintenant,
-    ...(decision.jusqua ? { jusqua: decision.jusqua } : {}), message: decision.message || ''
+    ...(decision.jusqua ? { jusqua: decision.jusqua } : {}), message: decision.message || '',
+    ...(decision.places || {})
   }));
   let clePrivee;
   try { clePrivee = await clePriveeDepuis(secretServeur(env)); } catch (_) { return json({ erreur: 'secret mal rempli' }, 503); }
